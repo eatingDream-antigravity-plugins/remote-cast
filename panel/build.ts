@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Panel bundler & minifier for Remote Cast -> panel/dist/panel.html (<= 64 KiB).
+// Panel bundler & minifier for Remote Cast -> panel/dist/panel.html (<= 10 MiB SEP-1865 limit).
 
 import fs from "node:fs";
 import os from "node:os";

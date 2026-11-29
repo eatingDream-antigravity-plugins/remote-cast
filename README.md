@@ -36,7 +36,7 @@ Remote Cast streams a Chrome tab into the side panel so you can watch and steer 
 - **Stays in the background on macOS**: Clicking, switching tabs, and opening new tabs (`chrome://newtab`) never steal window focus away from Antigravity.
 - **Adapts to slow networks, sharpens when still**: Pick **Auto**, **Saver**, **Low**, **Balanced**, or **High**. While you scroll or type it stays responsive, then settles into a crisp still frame with zero wasted bytes when idle.
 - **Settings right in the panel**: Click **Settings** (`⚙`) to change language, default quality, default connect mode, background refresh, and idle pause — backed by a hot-reloading `settings.json`.
-- **Fast, lightweight native panel**: Single Rust binary with a zero-dependency panel (`<= 64 KiB`), dark-first zero-flicker loading, and instant EN / 中文 switching.
+- **Fast, lightweight native panel**: Single Rust binary with a zero-dependency single-file panel, dark-first zero-flicker loading, and instant EN / 中文 switching.
 
 ## Quick Start
 
