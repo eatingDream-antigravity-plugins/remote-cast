@@ -40,7 +40,7 @@ button, .m, .e, .p, .ha, .l, .pg, .z, .bd, .da, .rm, #ti { display: inline-flex;
 .v, .ha, .da, .y, .hb { gap: 4px; }
 .nr, .r .da { gap: 6px; }
 .a, .nt { margin: 0 auto; }
-.a { max-width: 780px; padding: 4px 10px; }
+.a { max-width: 100%; padding: 4px 10px; }
 .v { min-height: 0; }
 html, body, #app, .a, .tt, .s, .lb, #sp2, .sg button, .rm { overflow: hidden; }
 #vo { overflow-y: auto; }
@@ -121,7 +121,7 @@ html, body, #app, .a, .tt, .s, .lb, #sp2, .sg button, .rm { overflow: hidden; }
 .y { inset: auto 0 0; z-index: 9; border-top: 1px solid var(--ln); }
 #ti { width: 148px; }
 .dv { width: 1px; background: var(--l2); margin: 0 2px; }
-.f { max-width: 400px; margin: auto; padding: 12px; }
+.f { max-width: 560px; width: 100%; margin: auto; padding: 14px; }
 .nt { align-self: center; max-width: 320px; }
 .d, .ol li { border-top: 1px solid var(--l2); }
 .d { padding-top: 8px; }
@@ -133,7 +133,10 @@ code { padding: 1px 4px; display: inline-block; max-width: 100%; white-space: no
 #sp2 { display: block; text-align: left; line-height: 20px; }
 @keyframes cp { 50% { box-shadow: 0 0 0 2px var(--bg), 0 0 0 5px #0000; } }
 @keyframes cs { 0% { transform: translateX(-100%); } to { transform: translateX(300%); } }
+@media (min-width: 521px) { .a { max-width: 960px; padding: 6px 16px; } }
+@media (min-width: 1025px) { .a { max-width: 1360px; padding: 8px 24px; } }
 @media (max-width: 640px) { #rv span { display: none; } #rv { width: 28px; padding: 0; } }
+@media (max-width: 520px) { .b, .f > .b { min-height: 34px; } }
 @media (max-width: 500px) { .hb span, .w, .uk, .fp { display: none; } .hb { width: 26px; padding: 0; } .a { padding: 4px 6px; } .nr { gap: 4px; } .in { padding: 0 8px; } .q { padding: 0 6px; } }
 @media (max-width: 480px) { .ph .da { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; width: 100%; max-width: 300px; } .ph .da > :last-child:nth-child(odd) { grid-column: 1 / -1; } }
 @media (max-width: 420px) { .h { gap: 4px; } .h .l { display: none; } .p { max-width: 112px; } .nr { flex-wrap: wrap; } .u { order: 2; flex: 1 0 100%; } .pg, #bq, #bi { order: 1; } #bq { margin-left: auto; } .rm { max-width: 44px; padding: 0 4px; } .r .mt { flex: 1 0 100%; } .r .da { width: 100%; } }

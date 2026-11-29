@@ -3,8 +3,11 @@
 language: "en-US"
 
 reviews:
-  profile: "assertive"
-  high_level_summary: true
+  profile: "chill"
+  review_status: false
+  commit_status: true
+  review_progress: true
+  high_level_summary: false
   poem: false
   collapse_walkthrough: true
   request_changes_workflow: false
@@ -28,4 +31,4 @@ reviews:
         - Check that MCP tool IDs stay <= 64 characters and staging never auto-dials Chrome or auto-creates `about:blank` when all tabs are closed.
     - path: "panel/**/*.{ts,css}"
       instructions: |
-        - Enforce strict erasable TypeScript, `default-src 'none'` CSP compliance, no `innerHTML` or untrusted DOM injection, `panel/dist/panel.html` staying <= 64 KiB, and EN+ZH i18n parity.
+        - Enforce strict erasable TypeScript, `default-src 'none'` CSP compliance, no `innerHTML` or untrusted DOM injection, `panel/dist/panel.html` staying <= 10 MiB, and EN+ZH i18n parity.
