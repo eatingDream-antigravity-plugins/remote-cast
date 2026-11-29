@@ -326,7 +326,7 @@ describe("Remote Cast panel net-policy.ts", () => {
     const bridgeSrc = fs.readFileSync(path.join(__dirname, "kit", "bridge.ts"), "utf8");
     const bytes = Buffer.byteLength(html, "utf8");
 
-    // Size gate: Panel Kit 64 KiB hard cap
+    // Size gate: Panel Kit 10 MiB SEP-1865 limit
     assert.ok(bytes <= HARD_MAX_BYTES, `panel.html is ${bytes} B (> ${HARD_MAX_BYTES} B hard gate)`);
 
     // Zero internal jargon (exclude internal SSR boot placeholder token)
