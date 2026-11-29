@@ -216,7 +216,7 @@ const setSb = (d: FramePayload, live?: boolean): void => { S.on = isSb = S.pa = 
 const chkConn = (d: FramePayload | null | undefined): boolean => !!(d?.[K_CN] === false && !isRec(d) && (goOff(eCode(d, "e_conn_lost"), d[K_ERR], d[K_PF]), 1));
 
 const bumpFps = (hit: number | boolean): void => { const t = nowMs(); if (hit) fTimes.push(t); while (fTimes[K_L] && t - fTimes[0] > 1500) fTimes.shift(); fpsVal = fTimes[K_L] ? M.min(60, rnd(fTimes[K_L] / 1.5)) : 0; };
-  const fitStage = (nw = painted ? D.vc[K_W] : 0, nh = painted ? D.vc[K_H] : 0): void => { const a = resolveStageAspect(+(S.pg[K_VW] ?? 0), +(S.pg[K_VH] ?? 0), nw, nh); if (a && a !== lAr) D.vw.style.setProperty("--ar", String(lAr = a)); };
+  const fitStage = (nw = painted ? D.vc[K_W] : 0, nh = painted ? D.vc[K_H] : 0): void => { const a = resolveStageAspect(+(S.pg[K_VW] ?? 0), +(S.pg[K_VH] ?? 0), nw, nh); if (a && a !== lAr) { lAr = a; D.vw.style.setProperty("--ar", String(a)); D.st?.style?.setProperty("--ar", String(a)); } };
 const paint = (url: string): void => {
   if (!isSafeImageUrl(url)) return;
   const gen = ++pGen, im = new Image(), dm = vp(); im.decoding = "async";
@@ -404,7 +404,7 @@ const mount = (): void => {
 
   root.replaceChildren(h(".a", 0,
     [".v#vo", 0,
-      hdr("o0", [".t"], mkLang(), bgB("bg0")),
+      hdr("o0", [".t"], bgB("bg0")),
       ["section.f", 0,
         [".oh", 0, mkEmblem("od", 1), [okI ? "s.bd.ok#op" : "s.bd#op"]],
         [".r#oe!", 0, ["s.mt#om"], [".da", 0, ["!#ob2!", ".i=dt"], ["!#or", ".i=rt"]], [".mn.ed2#od2!"]],
@@ -414,10 +414,9 @@ const mount = (): void => {
     ],
     [".v#vn", 0,
       hdr("ld", [".tw", 0, [".t#tb", "R=tablist;.a=tb"], ["!.nb#nt", ".a=nt", ico(9, 13)]],
-        mkLang(),
         hb0("bp", "pa", 1, "pa", "", "pi"),
         hb0("dc", "dcl", 3, "dc"),
-        hb0("rv", "rvl", 10, "rv3", ".dg"),
+        hb0("rv", "stop_cast", 10, "stop_cast", ".dg"),
         bgB("bg")
       ),
       [".nr", 0,
