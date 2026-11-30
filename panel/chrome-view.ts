@@ -152,9 +152,9 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
   let cfg: CfgState = { lang: K_AU, [K_DQ]: K_AU, [K_DCM]: K_AU, [K_BG]: 0, [K_IP]: 12, theme: K_SYS, [K_LHT]: K_DK, ...(boot[K_ST0] as Partial<CfgState> | undefined) };
   let cfgPath = boot[K_SP] || "settings.json", cfgGen = +(boot[K_SG] ?? 0) || 0, cfgErr = boot[K_SE] || "";
   let thP: ThemePreference = host.initialTheme ?? pTh(cfg.theme), lht: "light" | "dark" = host.savedHostTheme ?? pHt(cfg[K_LHT]), oht = lht, thIn = 0, thLk = 0;
-  let hostLoc: string | null = host.hostLocale ?? null;
+  let hostLoc: string | null = host.hostLocale ?? null, savedLg = host.savedLangChoice || "";
   const pickLg = (hl = hostLoc): PanelLang =>
-    resolvePanelLang({ saved: cfg.lang && cfg.lang !== K_AU ? cfg.lang : host.savedLangChoice || "", hostLocale: hl || "", navLang: nav?.language || "", bootLocale: boot.locale || host.rawBootLocale || "" });
+    resolvePanelLang({ saved: cfg.lang && cfg.lang !== K_AU ? cfg.lang : savedLg, hostLocale: hl || "", navLang: nav?.language || "", bootLocale: boot.locale || host.rawBootLocale || "" });
   let curLg: PanelLang = host.initialLang ?? pickLg(), T: I18nDict = I18N[curLg] || I18N.en;
   let portF: PortFileInfo | null = boot[K_PF] || null, tabSig = "", qApp = boot[K_QA] || "low";
   let errCode: string | null = null, errRaw: string | null = null, errDet = 0, cErr = false, hadTabs = S[K_TB][K_L] > 0;
@@ -200,7 +200,7 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
           try {
             let v: FramePayload | undefined;
             for (let rt = 0; ; ) {
-              if (destroyed) break;
+              if (destroyed || (rt && !canTools)) { v = undefined; break; }
               try {
                 v = await run(q.n, q.a);
                 if (destroyed || rt || v?.[K_EC] !== "relay_busy") break;
@@ -430,12 +430,13 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
     }
     if (!embedded) tog(lgBtns, "lg", curLg, "p");
     for (const [, n] of tMap) sA(n.lastChild as Element | null, "l", T.ct);
+    tabSig = ""; uTabs();
     renderGuide(); uOff(); syncBnr(); syncPauseUi(); syncCfgUi();
   };
   const setSS = (m: string, c = ""): void => { tx(D.ss, m); if (D.ss) D.ss[K_CNM] = c; };
   const saveCfg = async (patch: Record<string, unknown>, quiet?: number): Promise<boolean> => {
     if (!quiet) putCfg(patch as Partial<CfgState>);
-    if ("lang" in patch) { host.onLangChange?.(String(patch.lang), curLg); chkLg(); }
+    if ("lang" in patch) { const lv = String(patch.lang); savedLg = lv === K_AU ? "" : lv; host.onLangChange?.(lv, curLg); chkLg(); }
     if (K_DQ in patch && typeof patch[K_DQ] === "string" && QK[K_INC](patch[K_DQ])) setQ(patch[K_DQ], 1);
     if (!canCall()) return false;
     const failSv = () => { saveT = 0; setSS(T.svf, "erc"); };
@@ -666,14 +667,16 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
       if (KEYS.has(fk)) { pd(e); kyIn(fk, mods, fk === K_EN || fk === K_ES); return; }
       if (k[K_L] === 1 && !m && (!c || al)) { pd(e); !al && asc ? kyIn(k, mods, 0) : tyEv(k); }
     });
-    on(doc, "paste", (e: ClipboardEvent) => {
-      if (!S.on || S.pa || [D.ui, D.ti, D.di][K_INC](e[K_TR])) return;
+    on(D.st, "paste", (e: ClipboardEvent) => {
+      const tr = e[K_TR];
+      if (!S.on || S.pa || (tr !== D.st && tr !== D.si)) return;
       if (pSentAt && nowMs() - pSentAt < 250) { pSentAt = 0; pd(e); takeSi(); return; }
       if (pArm) { cTm(pArm); pArm = 0; } pd(e); const txt = e.clipboardData?.getData("text/plain") || ""; takeSi();
       toast(T.tps); txt ? tyEv(txt, 1) : kyIn(K_PASTE);
     });
     ck(doc, (e: Event) => { const el = e[K_TR] as Element | null; if (popOn && !el?.closest?.("#pp,#bq")) setPop(false); if (setOn && !el?.closest?.("#sw,#bg,#bg0")) setSet(false); });
     on(doc, K_KD, (e: KeyboardEvent) => {
+      if (embedded && !(e[K_TR] as Element | null)?.closest?.(".rc-scope")) return;
       if ((e.metaKey || e.ctrlKey) && low(e.key) === "l" && S.on && !isSb) { pd(e); D.ui[K_FC](); D.ui.select(); }
       else if (e.key === K_ES && (popOn || setOn)) { pd(e); (popOn ? (setPop(false), D.bq) : (setSet(false), S.on && !isSb ? D.bg : D.bg0))[K_FC](); }
     });
@@ -883,7 +886,8 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
       S.on = true; S.nt = isNoTabsPayload(d); act = lastFetchAt = nowMs();
       isSb = d[K_SB] === true || sbM || (S.pa && (!wasLive || !painted) && d[K_SB] !== false);
       if (d[K_EC] || d[K_ERR]) setPErr(d); sView(); uTabs(); uSt(); saveSwr();
-      if (d.changed && isSafeImageUrl(d[K_IDU]) && !S.nt && !isSb && !S.pa) paint(d[K_IDU]);
+      const sameTgt = d[K_AT] ? d[K_AT] === S.aid : !S.aid;
+      if (d.changed && sameTgt && isSafeImageUrl(d[K_IDU]) && !S.nt && !isSb && !S.pa) paint(d[K_IDU]);
       if (ready && actv()) { isSb ? schedOffP() : !S.pa && void poll(0); }
       return;
     }
@@ -903,7 +907,7 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
     setConnectionState({ ready: r, canCallTools: c }): void {
       ready = r ? 1 : 0; canTools = c ? 1 : 0;
       if (r && !c) setErr("b_notools");
-      if (!r || !c) { clr2(); rpcSc.clear(); }
+      if (!r || !c) { pollSeq++; clr2(); rpcSc.clear(); }
       uOff(); syncPauseUi();
     },
     applyToolResult,

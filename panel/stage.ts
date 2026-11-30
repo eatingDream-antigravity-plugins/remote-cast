@@ -25,6 +25,7 @@ let stopReveal: (() => void) | null = null;
 let started = 0;
 
 const initBridge = (): Promise<void> => {
+  view.setChildError(null);
   const th = (boot.settings as Partial<CfgState> | undefined)?.theme;
   app.setThemePreference?.(th === "light" || th === "dark" ? th : "system");
   return app.connect().then(() => {
