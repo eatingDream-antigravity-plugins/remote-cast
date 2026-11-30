@@ -57,7 +57,7 @@ html, body, #app, .a, .tt, .s, .lb, #sp2, .sg button, .rm { overflow: hidden; }
 .ed.ok, .hd, .bd.ok { color: var(--ok); }
 .ed.wn, .wp, .g, .rd.wn, .bd.wn { --c: var(--wn); }
 .ed.wn, .wp, .g { color: var(--wn); }
-.ed.ok, .ed.wn { background: currentColor; box-shadow: 0 0 0 2px var(--bg), 0 0 0 3px currentColor; animation: cp 2.4s infinite; }
+.ed.ok, .ed.wn { background: currentColor; box-shadow: 0 0 0 2px var(--bg), 0 0 0 3px currentColor; animation: rc-cp 2.4s infinite; }
 .x:hover, .dg, .dg:hover, .bd.er { --c: var(--er); }
 .erc { color: var(--er); }
 .ed.er, .rd.er { background: var(--er); }
@@ -100,7 +100,7 @@ html, body, #app, .a, .tt, .s, .lb, #sp2, .sg button, .rm { overflow: hidden; }
 .s { min-height: 200px; flex: 0 1 auto; width: 100%; max-height: 100%; aspect-ratio: var(--ar, 1.6); margin-block: 0; background: var(--s0); container-type: size; }
 .si { top: 0; left: 0; width: 1px; height: 1px; border: 0; opacity: 0; }
 .lb { inset: 0 0 auto; height: 2px; z-index: 6; }
-.lb::after { content: ""; display: block; width: 36%; animation: cs 1.1s infinite; }
+.lb::after { content: ""; display: block; width: 36%; animation: rc-cs 1.1s infinite; }
 .r { inset: 8px 8px auto; z-index: 8; flex-wrap: wrap; padding: 7px 10px; border-left: 3px solid var(--er); }
 .r.wn { border-left-color: var(--wn); }
 .r .mt { flex: 1 1 180px; }
@@ -135,8 +135,8 @@ html, body, #app, .a, .tt, .s, .lb, #sp2, .sg button, .rm { overflow: hidden; }
 code { padding: 1px 4px; display: inline-block; max-width: 100%; white-space: normal; }
 .sel { min-width: 116px; max-width: 150px; }
 #sp2 { display: block; text-align: left; line-height: 22px; }
-@keyframes cp { 50% { box-shadow: 0 0 0 2px var(--bg), 0 0 0 5px #0000; } }
-@keyframes cs { 0% { transform: translateX(-100%); } to { transform: translateX(300%); } }
+@keyframes rc-cp { 50% { box-shadow: 0 0 0 2px var(--bg), 0 0 0 5px #0000; } }
+@keyframes rc-cs { 0% { transform: translateX(-100%); } to { transform: translateX(300%); } }
 @media (max-width: 899.98px) {
   #vn .h { flex-wrap: wrap; padding-block: 6px; row-gap: 6px; }
   #vn .h .m { order: 1; }
@@ -153,3 +153,7 @@ code { padding: 1px 4px; display: inline-block; max-width: 100%; white-space: no
 @media (max-width: 340px) { .w { display: none; } }
 @media (max-width: 480px) { .ph .da { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; width: 100%; max-width: 300px; } .ph .da > :last-child:nth-child(odd) { grid-column: 1 / -1; } }
 @media (max-width: 420px) { .h { gap: 4px; } .nr { flex-wrap: wrap; } .u { order: 2; flex: 1 0 100%; } .pg, #bq, #bi { order: 1; } #bq { margin-left: auto; } .rm { max-width: 48px; padding: 0 4px; } .r .mt { flex: 1 0 100%; } .r .da { width: 100%; } }
+.rc-scope { height: 100%; }
+.rc-scope[data-embedded="1"] { height: auto; }
+.rc-scope[data-embedded="1"] .a { padding: 0; max-width: 100%; height: auto; overflow: visible; }
+.rc-scope[data-embedded="1"] .s { min-height: 320px; }
