@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The project uses [Semantic Versioning](https://semver.org/) and updates this file automatically via [Release Please](https://github.com/googleapis/release-please) from Conventional Commits.
 
+## [0.8.0](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.7.10...v0.8.0) (2026-11-30)
+
+
+### Features
+
+* **panel:** extract shared mountChromeView for Agy Deck embedding ([#66](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/66)) ([e56d009](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/e56d009a46c2eb97ff8e5905607b20ecabe689ec))
+
 ## [0.7.10](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.7.9...v0.7.10) (2026-11-30)
 
 
