@@ -8,6 +8,7 @@ import { assertPanelInvariants, checkEnNoCjk, checkI18nParity, HARD_MAX_BYTES, W
 import { I18N } from "../i18n.ts";
 import { mapBridgeErrorKey } from "../net-policy.ts";
 import type { FramePayload } from "../net-policy.ts";
+import { mountChromeView } from "../chrome-view.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const panelDir = path.resolve(__dirname, "..");
@@ -53,6 +54,7 @@ interface MockElement {
   replaceChildren(...items: Array<MockElement | null>): void;
   insertBefore(it: MockElement | null): MockElement | null;
   remove(): void;
+  contains(x: MockElement | null): boolean;
   closest(): null;
   focus(): void;
   select(): void;
@@ -80,12 +82,20 @@ function bootPanel(
     storage,
     visibilityState = "visible",
     deferConnect = false,
+    throwStorage = false,
+    strictTimers = false,
+    innerWidth = 480,
+    clientSize = 400,
   }: {
     navLang?: string;
     hostLocale?: string;
     storage?: Map<string, string>;
     visibilityState?: "visible" | "hidden";
     deferConnect?: boolean;
+    throwStorage?: boolean;
+    strictTimers?: boolean;
+    innerWidth?: number;
+    clientSize?: number;
   } = {}
 ) {
   const html = fs.readFileSync(path.join(panelDir, "dist", "panel.html"), "utf8");
@@ -133,6 +143,7 @@ function bootPanel(
           for (const c of n?.children || []) {
             if (sel === "[data-i],[data-a],[data-p],[data-t]" && (c.dataset?.i || c.dataset?.a || c.dataset?.p || c.dataset?.t)) out.push(c);
             else if (sel === "[data-k],[data-sc]" && (c.dataset?.k || c.dataset?.sc)) out.push(c);
+            else if (sel.startsWith("[data-") && (c.dataset as Record<string, string>)?.[sel.slice(6, -1)]) out.push(c);
             walk(c);
           }
         };
@@ -140,18 +151,24 @@ function bootPanel(
         return out;
       },
       children: kids,
-      append(...items: Array<MockElement | null>) { for (const it of items) it && kids.push(it); },
+      append(...items: Array<MockElement & { __frag?: boolean }>) {
+        for (const it of items) {
+          if (it?.__frag) kids.push(...it.children);
+          else if (it) kids.push(it);
+        }
+      },
       appendChild(it: MockElement | null) { if (it) kids.push(it); return it; },
-      replaceChildren(...items: Array<MockElement | null>) { kids.length = 0; node.append(...items); },
+      replaceChildren(...items: Array<MockElement & { __frag?: boolean }>) { kids.length = 0; node.append(...items); },
       insertBefore(it: MockElement | null) { if (it) kids.push(it); return it; },
       remove() {},
+      contains(x: MockElement | null): boolean { return !!x && (x === node || kids.some((c) => c.contains(x))); },
       closest() { return null; },
       focus() {},
       select() {},
       getContext() { return { drawImage() {} }; },
-      getBoundingClientRect() { return { left: 0, right: 400, top: 0, bottom: 300, width: 400, height: 300 }; },
-      clientWidth: 400,
-      clientHeight: 300,
+      getBoundingClientRect() { return { left: 120, right: 240, top: 40, bottom: 68, width: 400, height: 600 }; },
+      clientWidth: clientSize,
+      clientHeight: clientSize ? 300 : 0,
       listeners,
     };
     return node;
@@ -168,7 +185,7 @@ function bootPanel(
     createElement(t: string) { return mkEl(t); },
     createElementNS(_ns: string, t: string) { return mkEl(t); },
     createTextNode(t: string) { return { nodeType: 3, textContent: String(t) }; },
-    createDocumentFragment() { return mkEl("frag"); },
+    createDocumentFragment() { const f = mkEl("frag") as MockElement & { __frag?: boolean }; f.__frag = true; return f; },
   };
   const posted: PostedMessage[] = [];
   const winListeners = new Map<string, Array<(ev: unknown) => void>>();
@@ -176,10 +193,10 @@ function bootPanel(
     parent: { postMessage(msg: PostedMessage) { posted.push(msg); } },
     addEventListener(ev: string, fn: (ev: unknown) => void) { if (!winListeners.has(ev)) winListeners.set(ev, []); winListeners.get(ev)!.push(fn); },
     removeEventListener(ev: string, fn: (ev: unknown) => void) { winListeners.set(ev, (winListeners.get(ev) || []).filter((f) => f !== fn)); },
-    innerWidth: 480,
+    innerWidth,
     innerHeight: 720,
   };
-  let disposed = false;
+  let disposed = false, roCb: ((entries: ReadonlyArray<{ contentRect?: { width: number; height: number } }>) => void) | null = null, roDisc = false, ioDisc = false;
   const activeTimers = new Set<ReturnType<typeof setTimeout>>();
   const scheduledDelays: number[] = [];
   const scheduleTimer = (fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
@@ -200,8 +217,12 @@ function bootPanel(
     console,
     requestAnimationFrame: (fn: () => void) => scheduleTimer(fn, 0),
     cancelAnimationFrame: cancelTimer,
-    ResizeObserver: class { observe() {} disconnect() {} },
-    IntersectionObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class {
+      constructor(cb: (entries: ReadonlyArray<{ contentRect?: { width: number; height: number } }>) => void) { roCb = cb; }
+      observe() {}
+      disconnect() { roDisc = true; }
+    },
+    IntersectionObserver: class { observe() {} disconnect() { ioDisc = true; } },
     Image: class {},
     Map, Set, Array, Object, Math, JSON, RegExp, Promise, Error, Number, String, Boolean,
     Date: { now: () => nowMs },
@@ -217,6 +238,23 @@ function bootPanel(
     };
   }
   const ctx = vm.createContext(ctxGlobals);
+  if (throwStorage) {
+    Object.defineProperty(ctx, "localStorage", {
+      configurable: true,
+      get() { const err = new Error("Blocked localStorage in sandboxed iframe"); err.name = "SecurityError"; throw err; },
+    });
+  }
+  if (strictTimers) {
+    const vmGlobal = vm.runInContext("globalThis", ctx) as object;
+    ctx.setTimeout = function strictSetTimeout(this: unknown, fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) {
+      if (this && this !== vmGlobal && this !== globalThis) throw new TypeError("Illegal invocation");
+      return scheduleTimer(fn, ms, ...args);
+    };
+    ctx.clearTimeout = function strictClearTimeout(this: unknown, id: ReturnType<typeof setTimeout>) {
+      if (this && this !== vmGlobal && this !== globalThis) throw new TypeError("Illegal invocation");
+      cancelTimer(id);
+    };
+  }
   vm.runInContext(match[1], ctx);
 
   const initReq = posted.find((m) => m.method === "ui/initialize");
@@ -243,8 +281,8 @@ function bootPanel(
     activeTimers.clear();
   };
   return {
-    els, posted, msgHandler, win, doc, winListeners, activeTimers, scheduledDelays,
-    resolveConnect, setNow: (v: number) => { nowMs = v; }, cleanup,
+    els, posted, msgHandler, win, doc, winListeners, activeTimers, scheduledDelays, initReq,
+    resolveConnect, setNow: (v: number) => { nowMs = v; }, getRoCb: () => roCb, getObserverDisc: () => ({ roDisc, ioDisc }), cleanup,
   };
 }
 
@@ -1116,5 +1154,228 @@ describe("Remote Cast panel kit invariants & Wave 2 regressions", () => {
     } finally {
       h.cleanup();
     }
+  });
+
+  it("boots built panel.html cleanly in sandboxed vm (throwing localStorage + strict WebIDL timers + targetEpoch/staleTarget)", async () => {
+    const h = bootPanel(
+      { connected: true, paused: false, tabs: [{ targetId: "t1", title: "Home", url: "https://a.test" }], activeTargetId: "t1", seq: 1, frameHash: "h1" },
+      { visibilityState: "hidden", innerWidth: 400, clientSize: 0, throwStorage: true, strictTimers: true, deferConnect: true }
+    );
+    const { els, posted, win, winListeners, msgHandler, initReq } = h;
+    let fakeNowMs = 10_000;
+    const stepNow = (d: number) => { fakeNowMs += d; h.setNow(fakeNowMs); };
+    try {
+      assert.ok(initReq, "panel must send ui/initialize without crashing on blocked localStorage");
+      assert.equal(typeof msgHandler, "function");
+      msgHandler({ source: win.parent, data: { jsonrpc: "2.0", id: initReq!.id, result: { protocolVersion: "2024-01-01", hostContext: { theme: "dark" }, hostCapabilities: { serverTools: {} } } } });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal((winListeners.get("message") || []).length, 0, "failed handshake must remove message listener");
+      assert.equal(els.get("ob")!.disabled, true, "controls must stay gated before handshake succeeds");
+
+      els.get("er")!.listeners.get("click")?.[0]?.();
+      await new Promise((r) => setTimeout(r, 10));
+      const initReq2 = posted.filter((m) => m.method === "ui/initialize").pop();
+      assert.ok(initReq2 && initReq2.id !== initReq!.id, "Retry must send a fresh ui/initialize");
+      const msgHandler2 = winListeners.get("message")?.[0]!;
+      assert.equal(typeof msgHandler2, "function", "Retry must re-attach message listener");
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: initReq2.id, result: { protocolVersion: "2026-01-26", hostContext: { theme: "dark" }, hostCapabilities: { serverTools: {} } } } });
+      await new Promise((r) => setTimeout(r, 15));
+
+      assert.equal(els.get("tb")!.children.includes(els.get("nt")!), false, "+ button must live outside scrolling tablist");
+      const frameCalls = posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_frame");
+      assert.ok(frameCalls.length >= 1, "panel must start background polling when hidden");
+      assert.equal(frameCalls[0].params!.arguments!.waitMs, 0);
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: frameCalls[0].id, result: { structuredContent: { connected: true, activeTargetId: "t1", changed: false, unchanged: true, screencastPausedIdle: true } } } });
+      await new Promise((r) => setTimeout(r, 10));
+
+      stepNow(300);
+      h.getRoCb()!([{ contentRect: { width: 420, height: 600 } }]);
+      await new Promise((r) => setTimeout(r, 10));
+      const callsAfterReveal = posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_frame");
+      assert.ok(callsAfterReveal.length >= 2 && callsAfterReveal.at(-1)!.params!.arguments!.forceRefresh === true);
+
+      stepNow(50);
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: callsAfterReveal.at(-1)!.id, result: { structuredContent: { connected: true, activeTargetId: "t1", connectionMode: "remote", remotePort: 9223, crisp: true, format: "webp", changed: false, unchanged: true, serverMs: 10, screencastPausedIdle: false } } } });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(els.get("qh")!.hidden, false);
+      assert.equal(els.get("rm")!.hidden, false);
+      assert.equal(els.get("rm")!.textContent, "Separate");
+
+      els.get("rl")!.listeners.get("click")?.[0]?.();
+      await new Promise((r) => setTimeout(r, 10));
+      const inCall = posted.find((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_input");
+      assert.equal(inCall?.params?.arguments?.targetEpoch, 1);
+      stepNow(1200);
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: inCall!.id, result: { structuredContent: { ok: false, connected: true, staleTarget: true, epoch: 4, connectionMode: "remote", activeTargetId: "t1", serverMs: 1180 } } } });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(els.get("sm")!.textContent, "Separate Chrome");
+      const prePausePoll = posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_frame").pop();
+      if (prePausePoll) {
+        msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: prePausePoll.id, result: { structuredContent: { connected: true, activeTargetId: "t1", changed: false, unchanged: true } } } });
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      els.get("bp")!.listeners.get("click")?.[0]?.();
+      await new Promise((r) => setTimeout(r, 10));
+      const pauseFailCall = posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_input").pop();
+      assert.equal(pauseFailCall?.params?.arguments?.events?.[0]?.action, "pause");
+      assert.equal(els.get("bp")!.getAttribute("aria-pressed"), "false");
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: pauseFailCall!.id, result: { structuredContent: { ok: false, connected: true, error: "relay busy" } } } });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(els.get("bn")!.hidden, false);
+      const stickyPoll1 = posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_frame").pop();
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: stickyPoll1!.id, result: { structuredContent: { connected: true, activeTargetId: "t1", changed: false, unchanged: true } } } });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(els.get("bn")!.hidden, false);
+      assert.equal(els.get("dm")!.textContent, "Couldn't pause. Try again.");
+
+      els.get("bp")!.listeners.get("click")?.[0]?.();
+      await new Promise((r) => setTimeout(r, 10));
+      const pauseCall = posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_input").pop();
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: pauseCall!.id, result: { structuredContent: { ok: true, connected: true, paused: true, pauseEpoch: 4 } } } });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(els.get("bp")!.getAttribute("aria-pressed"), "true");
+      assert.equal(els.get("bn")!.hidden, true);
+
+      els.get("bp")!.listeners.get("click")?.[0]?.();
+      await new Promise((r) => setTimeout(r, 10));
+      const resumeCall = posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_input").pop();
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: resumeCall!.id, result: { structuredContent: { ok: true, connected: true, paused: false, pauseEpoch: 5 } } } });
+      await new Promise((r) => setTimeout(r, 30));
+      const callsAfterSlowInput = posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_frame");
+      const lastCall = callsAfterSlowInput[callsAfterSlowInput.length - 1];
+      assert.equal(lastCall.params!.arguments!.qualityPreset, "high");
+
+      const inputCountBeforePaste = posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_input").length;
+      els.get("st")!.listeners.get("keydown")?.[0]?.({ target: els.get("si"), key: "v", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false, keyCode: 86, preventDefault() {} });
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: lastCall.id, result: { structuredContent: { connected: true, activeTargetId: "t-popup", epoch: 5, popupSwitched: true, tabs: [{ targetId: "t1" }, { targetId: "t-popup" }], changed: false, unchanged: true } } } });
+      await new Promise((r) => setTimeout(r, 140));
+      assert.equal(posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_input").length, inputCountBeforePaste);
+      const preStandbyPoll = posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_frame").pop();
+      if (preStandbyPoll && preStandbyPoll.id !== lastCall.id) {
+        msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: preStandbyPoll.id, result: { structuredContent: { connected: true, activeTargetId: "t-popup", changed: false, unchanged: true } } } });
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      els.get("dc")!.listeners.get("click")?.[0]?.();
+      await new Promise((r) => setTimeout(r, 10));
+      const standbyFailCall = posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_disconnect").pop();
+      assert.equal(standbyFailCall?.params?.arguments?.mode, "standby");
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: standbyFailCall!.id, result: { structuredContent: { ok: false, unconfirmed: true, error: "relay busy" } } } });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(els.get("vn")!.hidden, false);
+      const stickyPoll2 = posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_frame").pop();
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: stickyPoll2!.id, result: { structuredContent: { connected: true, activeTargetId: "t-popup", changed: false, unchanged: true } } } });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(els.get("bn")!.hidden, false);
+      els.get("dx")!.listeners.get("click")?.[0]?.();
+      assert.equal(els.get("bn")!.hidden, true);
+
+      els.get("dc")!.listeners.get("click")?.[0]?.();
+      await new Promise((r) => setTimeout(r, 10));
+      const standbyOkCall = posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_disconnect").pop();
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: standbyOkCall!.id, result: { structuredContent: { ok: true, connected: true, paused: true, standby: true, pauseEpoch: 6 } } } });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(els.get("vo")!.hidden, false);
+      assert.equal(els.get("op")!.textContent, "Standby · Grant Kept");
+      assert.equal(els.get("ob")!.textContent, "Resume Stream");
+      assert.equal(els.get("orv")!.hidden, false);
+
+      els.get("ob")!.listeners.get("click")?.[0]?.();
+      await new Promise((r) => setTimeout(r, 10));
+      const resumeStandbyCall = posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_input").pop();
+      assert.equal(resumeStandbyCall?.params?.arguments?.events?.[0]?.action, "resume");
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: resumeStandbyCall!.id, result: { structuredContent: { ok: true, connected: true, paused: false, pauseEpoch: 7 } } } });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(els.get("vn")!.hidden, false);
+
+      els.get("rv")!.listeners.get("click")?.[0]?.();
+      await new Promise((r) => setTimeout(r, 10));
+      const discOkCall = posted.filter((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_disconnect").pop();
+      assert.equal(discOkCall?.params?.arguments?.mode, "revoke");
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: discOkCall!.id, result: { structuredContent: { ok: true, connected: false } } } });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(els.get("vo")!.hidden, false);
+      assert.equal(els.get("orv")!.hidden, true);
+
+      els.get("ob")!.listeners.get("click")?.[0]?.();
+      await new Promise((r) => setTimeout(r, 10));
+      const personalCall = posted.find((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_connect");
+      assert.equal(personalCall?.params?.arguments?.mode, "personal");
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: personalCall!.id, result: { structuredContent: { connected: false } } } });
+      await new Promise((r) => setTimeout(r, 10));
+
+      els.get("ol")!.listeners.get("click")?.[0]?.();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(posted.find((m) => m.method === "tools/call" && m.params?.name === "chrome_stream_launch"));
+
+      msgHandler2({ source: win.parent, data: { jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} } });
+      assert.deepEqual(h.getObserverDisc(), { roDisc: true, ioDisc: true });
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("mountChromeView embedded mode wraps .rc-scope[data-embedded], omits theme/lang rows, maps tools, and cleans up listeners", async () => {
+    const els = new Map<string, MockElement>();
+    const docListeners = new Map<string, number>();
+    const winListeners = new Map<string, number>();
+    const mk = (tag = "div"): MockElement => {
+      const attrs = new Map<string, string>(), ls = new Map<string, Array<(a?: any) => void>>(), kids: MockElement[] = [], cls = new Set<string>();
+      let id0 = "";
+      const n: MockElement = {
+        tagName: tag.toUpperCase(), style: { setProperty() {}, colorScheme: "", backgroundColor: "", transform: "", left: "", top: "" },
+        dataset: {}, hidden: false, disabled: false, open: false, textContent: "", value: "", title: "", children: kids, listeners: ls,
+        clientWidth: 400, clientHeight: 300,
+        get className() { return [...cls].join(" "); },
+        set className(v: string) { cls.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach((c) => cls.add(c)); },
+        classList: { toggle(c, f) { const on = f !== undefined ? !!f : !cls.has(c); on ? cls.add(c) : cls.delete(c); return on; }, add(c) { cls.add(c); }, remove(c) { cls.delete(c); }, contains(c) { return cls.has(c); } },
+        get id() { return id0; }, set id(v: string) { id0 = String(v || ""); if (id0) els.set(id0, n); },
+        get firstChild() { return kids[0] || null; }, get lastChild() { return kids[kids.length - 1] || null; }, get nextSibling() { return null; },
+        setAttribute(k, v) { attrs.set(k, String(v)); }, getAttribute(k) { return attrs.get(k) ?? null; },
+        addEventListener(e, f) { if (!ls.has(e)) ls.set(e, []); ls.get(e)!.push(f); },
+        removeEventListener(e, f) { ls.set(e, (ls.get(e) || []).filter((x) => x !== f)); },
+        querySelector() { return mk(); }, querySelectorAll() { return []; },
+        append(...xs) { for (const x of xs) if (x) kids.push(x); }, appendChild(x) { if (x) kids.push(x); return x; },
+        replaceChildren(...xs) { kids.length = 0; n.append(...xs); }, insertBefore(x) { if (x) kids.push(x); return x; },
+        remove() {}, contains(x) { return !!x && (x === n || kids.some((c) => c.contains(x))); }, closest() { return null; }, focus() {}, select() {}, getContext() { return { drawImage() {} }; },
+        getBoundingClientRect() { return { left: 0, right: 400, top: 0, bottom: 300, width: 400, height: 300 }; },
+      };
+      return n;
+    };
+    const root = mk("div");
+    const fakeDoc = {
+      ...mk("document"), documentElement: mk("html"), body: mk("body"), visibilityState: "visible",
+      createElement: (t: string) => mk(t), createElementNS: (_: string, t: string) => mk(t),
+      createTextNode: (t: string) => ({ nodeType: 3, textContent: String(t) }),
+      addEventListener: (e: string) => { docListeners.set(e, (docListeners.get(e) || 0) + 1); },
+      removeEventListener: (e: string) => { docListeners.set(e, Math.max(0, (docListeners.get(e) || 0) - 1)); },
+    } as unknown as Document;
+    const fakeWin = {
+      addEventListener: (e: string) => { winListeners.set(e, (winListeners.get(e) || 0) + 1); },
+      removeEventListener: (e: string) => { winListeners.set(e, Math.max(0, (winListeners.get(e) || 0) - 1)); },
+    } as unknown as Window & typeof globalThis;
+    const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const handle = mountChromeView(root as unknown as HTMLElement, {
+      doc: fakeDoc, win: fakeWin, embedded: true, initialReady: true, initialCanCallTools: true, initialLang: "en",
+      callTool: async (tool, args) => {
+        calls.push({ tool, args });
+        if (tool === "connect") return { ok: true, structuredContent: { connected: true, activeTargetId: "t1", tabs: [{ targetId: "t1", title: "Docs", url: "https://example.com" }], epoch: 1 } };
+        return { ok: true, structuredContent: { connected: true, activeTargetId: "t1", changed: false, unchanged: true } };
+      },
+    });
+    assert.equal(root.children[0]?.className, "rc-scope");
+    assert.equal(root.children[0]?.dataset.rc, undefined);
+    assert.equal(root.children[0]?.dataset.embedded, "1");
+    assert.equal(els.has("sl"), false, "embedded mode omits standalone language select");
+    assert.equal(els.has("sq"), true, "embedded mode keeps quality settings select");
+    els.get("ob")!.listeners.get("click")?.[0]?.();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(calls[0]?.tool, "connect");
+    assert.equal(calls[1]?.tool, "frame");
+    handle.destroy();
+    assert.equal(root.children.length, 0);
+    for (const v of docListeners.values()) assert.equal(v, 0);
+    for (const v of winListeners.values()) assert.equal(v, 0);
   });
 });
