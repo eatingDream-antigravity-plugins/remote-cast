@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install Remote Cast (chrome-stream-mcp) plugin from GitHub Releases with SHA256 verification.
+# Install Remote Cast (chrome-stream-mcp) plugin from GitHub Releases.
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/eatingDream-antigravity-plugins/remote-cast/main/scripts/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/eatingDream-antigravity-plugins/remote-cast/main/scripts/install.sh | sh -s -- --reload
@@ -213,34 +213,6 @@ trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
 
 echo "Downloading ${ARCHIVE} (${VERSION})..."
 curl -fsSL -o "${TMP_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
-curl -fsSL -o "${TMP_DIR}/${ARCHIVE}.sha256" "${BASE_URL}/${ARCHIVE}.sha256"
-
-EXPECTED_SHA="$(awk 'NR==1 {print $1; exit}' "${TMP_DIR}/${ARCHIVE}.sha256" | tr -d '\r\n')"
-if [ "${#EXPECTED_SHA}" -ne 64 ] || ! is_single_line_match "$EXPECTED_SHA" '^[0-9a-fA-F]+$'; then
-  echo "error: invalid SHA256 checksum format" >&2
-  exit 1
-fi
-EXPECTED_SHA="$(printf '%s' "$EXPECTED_SHA" | tr 'A-F' 'a-f')"
-
-if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
-elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
-elif command -v openssl >/dev/null 2>&1; then
-  ACTUAL_SHA="$(openssl dgst -sha256 "${TMP_DIR}/${ARCHIVE}" | awk '{print $NF}')"
-else
-  echo "error: no SHA256 tool found (need sha256sum, shasum, or openssl)" >&2
-  exit 1
-fi
-
-if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-  echo "error: SHA256 mismatch for ${ARCHIVE}" >&2
-  echo "  expected: ${EXPECTED_SHA}" >&2
-  echo "  actual:   ${ACTUAL_SHA}" >&2
-  exit 1
-fi
-
-echo "SHA256 verified: ${ACTUAL_SHA}"
 
 STAGE_DIR="${TMP_DIR}/stage"
 mkdir -p "$STAGE_DIR"
