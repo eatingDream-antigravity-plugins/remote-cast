@@ -519,21 +519,27 @@ impl SettingsStore {
             return Err(format!("Failed writing settings.json: {err}"));
         }
 
-        let identity = match read_fingerprint(&self.path) {
-            Ok(Some(fp)) => LoadedIdentity::File(fp),
-            Ok(None) => LoadedIdentity::Missing,
-            Err(_) => LoadedIdentity::InspectError,
+        let (identity, post_err) = match read_fingerprint(&self.path) {
+            Ok(Some(fp)) => (LoadedIdentity::File(fp), None),
+            Ok(None) => (LoadedIdentity::Missing, None),
+            Err(_) => (
+                LoadedIdentity::InspectError,
+                Some("invalid_settings".to_string()),
+            ),
         };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.settings = next;
         st.identity = identity;
-        st.error = None;
+        st.error = post_err;
         st.gen += 1;
-        let out = json!({
+        let mut out = json!({
             "settings": st.settings,
             "settingsPath": self.display_path,
             "settingsGen": st.gen,
         });
+        if let Some(ref err) = st.error {
+            out["settingsError"] = json!(err);
+        }
         drop(lock);
         Ok(out)
     }
