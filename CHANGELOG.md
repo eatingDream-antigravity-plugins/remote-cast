@@ -87,26 +87,26 @@ The project uses [Semantic Versioning](https://semver.org/) and updates this fil
 
 * unify Remote Cast titles, kebab-case URLs, iframe height, and outcome-first docs ([#29](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/29)) ([15ebf9b](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/15ebf9ba8c675a67f05c97e13d410e4c43998fc5))
 
-## [0.5.3](https://github.com/eatingDream-antigravity-plugins/RemoteCast/compare/v0.5.2...v0.5.3) (2026-11-27)
+## [0.5.3](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.5.2...v0.5.3) (2026-11-27)
 
 
 ### Bug Fixes
 
-* shorten app-only launch tool to chrome_stream_launch (&lt;=64 chars) ([#27](https://github.com/eatingDream-antigravity-plugins/RemoteCast/issues/27)) ([c5800c1](https://github.com/eatingDream-antigravity-plugins/RemoteCast/commit/c5800c1857d468bd3f39247059eace0724c2c969))
+* shorten app-only launch tool to chrome_stream_launch (&lt;=64 chars) ([#27](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/27)) ([c5800c1](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/c5800c1857d468bd3f39247059eace0724c2c969))
 
-## [0.5.2](https://github.com/eatingDream-antigravity-plugins/RemoteCast/compare/v0.5.1...v0.5.2) (2026-11-27)
-
-
-### Bug Fixes
-
-* tighten chrome-stream skill trigger guard and RemoteCast branding ([#25](https://github.com/eatingDream-antigravity-plugins/RemoteCast/issues/25)) ([095a2d8](https://github.com/eatingDream-antigravity-plugins/RemoteCast/commit/095a2d852b6fb4f4ae177c06b422976f26139fe1))
-
-## [0.5.1](https://github.com/eatingDream-antigravity-plugins/chrome-stream-mcp/compare/v0.5.0...v0.5.1) (2026-11-26)
+## [0.5.2](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.5.1...v0.5.2) (2026-11-27)
 
 
 ### Bug Fixes
 
-* align display branding and panel wordmark to RemoteCast ([#22](https://github.com/eatingDream-antigravity-plugins/chrome-stream-mcp/issues/22)) ([793e3de](https://github.com/eatingDream-antigravity-plugins/chrome-stream-mcp/commit/793e3de61e2d4b999f78f37ee013e6891b7e4b10))
+* tighten chrome-stream skill trigger guard and Remote Cast branding ([#25](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/25)) ([095a2d8](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/095a2d852b6fb4f4ae177c06b422976f26139fe1))
+
+## [0.5.1](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.5.0...v0.5.1) (2026-11-26)
+
+
+### Bug Fixes
+
+* align display branding and panel wordmark to Remote Cast ([#22](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/22)) ([793e3de](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/793e3de61e2d4b999f78f37ee013e6891b7e4b10))
 
 ## [0.5.0](https://github.com/eatingDream-antigravity-plugins/chrome-stream-mcp/compare/v0.4.0...v0.5.0) (2026-11-26)
 

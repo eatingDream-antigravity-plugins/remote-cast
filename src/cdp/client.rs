@@ -3611,4 +3611,54 @@ pub mod tests {
                 && m["params"]["enabled"] == true));
         client.dispose();
     }
+
+    #[test]
+    fn navigate_and_new_tab_reject_unsafe_schemes_and_local_paths_without_egress() {
+        let (client, holder) = make_mock_client(vec![tab("t1", "One", "https://one.test")]);
+        for bad_url in [
+            "file:///etc/passwd",
+            "  FILE:///private/secret",
+            "data:text/html,<script>alert(1)</script>",
+            "javascript:alert(1)",
+            "view-source:https://one.test",
+            "/etc/passwd",
+            "~/secret-notes.md",
+            "./local.html",
+            "../parent.json",
+            "C:\\Windows\\win.ini",
+        ] {
+            for action in ["navigate", "new_tab"] {
+                let err = client
+                    .dispatch_input_batch(InputBatchParams {
+                        target_id: Some("t1".into()),
+                        target_epoch: Some(client.tab_epoch()),
+                        events: vec![InputEvent {
+                            action: action.into(),
+                            url: Some(bad_url.into()),
+                            ..Default::default()
+                        }],
+                    })
+                    .unwrap_err();
+                assert!(!err.message.contains("passwd"));
+                assert!(!err.message.contains("secret"));
+            }
+        }
+        let sent = holder
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .state
+            .lock()
+            .unwrap()
+            .sent
+            .clone();
+        assert!(
+            !sent
+                .iter()
+                .any(|m| m["method"] == "Page.navigate" || m["method"] == "Target.createTarget"),
+            "rejected URLs must never reach Page.navigate or Target.createTarget: {sent:?}"
+        );
+        client.dispose();
+    }
 }

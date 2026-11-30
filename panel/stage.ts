@@ -708,7 +708,7 @@ const flIn = async (): Promise<void> => {
   inB = 1;
   const isT = (a: string) => /_tab$/.test(a), [f0, bTid, bTep] = qIn[0], isTab = isT(f0[K_AC]);
   let k = 1;
-  while (k < qIn[K_L] && isT(qIn[k][0][K_AC]) === isTab && qIn[k][1] === bTid && qIn[k][2] === bTep) k++;
+  while (k < 256 && k < qIn[K_L] && isT(qIn[k][0][K_AC]) === isTab && qIn[k][1] === bTid && qIn[k][2] === bTep) k++;
   const batch = coalesceInputEvents(qIn.splice(0, k).map((x) => x[0]));
   const closed = batch.filter((e) => e[K_AC] === "close_tab" && e[K_TID]).map((e) => e[K_TID] as string);
   const needEp = batch.some((e) => PAGE_ACT.has(e[K_AC])), ep = S.ep;

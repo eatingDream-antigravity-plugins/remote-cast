@@ -16,6 +16,9 @@ pub fn attach_settings_snapshot(val: &mut Value, settings: Option<&Arc<SettingsS
         return;
     };
     let mut snap = store.snapshot();
+    if let Some(snap_obj) = snap.as_object_mut() {
+        snap_obj.remove("settingsPath");
+    }
     if let Some(settings_obj) = snap.get_mut("settings").and_then(Value::as_object_mut) {
         settings_obj.remove("portFile");
         settings_obj.remove("userDataDir");
@@ -30,6 +33,7 @@ pub fn attach_settings_snapshot(val: &mut Value, settings: Option<&Arc<SettingsS
 /// Strips sensitive local path / DevTools WS token fields and personal hostnames from any relay JSON.
 pub fn redact_relay_payload(val: &mut Value) {
     if let Some(obj) = val.as_object_mut() {
+        obj.remove("settingsPath");
         if obj.contains_key("hostname") {
             obj.insert("hostname".to_string(), json!("localhost"));
         }
@@ -341,6 +345,7 @@ fn handle_config(settings: Option<&Arc<SettingsStore>>, args: Value) -> Value {
     match action {
         "get" => {
             let mut snap = store.snapshot();
+            redact_relay_payload(&mut snap);
             snap["ok"] = json!(true);
             snap["locale"] = json!(lang.as_str());
             let text = match lang {
@@ -356,6 +361,7 @@ fn handle_config(settings: Option<&Arc<SettingsStore>>, args: Value) -> Value {
             let patch = args.get("patch").cloned().unwrap_or_else(|| json!({}));
             match store.update_patch(patch) {
                 Ok(mut snap) => {
+                    redact_relay_payload(&mut snap);
                     snap["ok"] = json!(true);
                     snap["locale"] = json!(lang.as_str());
                     let text = match lang {
@@ -374,6 +380,7 @@ fn handle_config(settings: Option<&Arc<SettingsStore>>, args: Value) -> Value {
                         Lang::ZhCn => "保存设置失败。",
                     };
                     let mut snap = store.snapshot();
+                    redact_relay_payload(&mut snap);
                     snap["ok"] = json!(false);
                     snap["errorCode"] = json!(code);
                     snap["error"] = json!(text);
@@ -1112,7 +1119,10 @@ mod tests {
             json!({}),
         );
         let rendered = stage.to_string();
+        let dir_str = dir.to_string_lossy();
         assert!(!rendered.contains("example-user"));
+        assert!(!rendered.contains(dir_str.as_ref()));
+        assert!(stage["structuredContent"].get("settingsPath").is_none());
         assert!(stage["structuredContent"]["settings"]
             .get("portFile")
             .is_none());
@@ -1121,11 +1131,34 @@ mod tests {
             .is_none());
         assert_eq!(stage["structuredContent"]["settings"]["lang"], "en");
 
+        let cfg_get = dispatch_tool_with_context(
+            &relay,
+            None,
+            Some(&store),
+            "chrome_stream_config",
+            json!({ "action": "get" }),
+        );
+        assert!(cfg_get["structuredContent"].get("settingsPath").is_none());
+        assert!(!cfg_get.to_string().contains(dir_str.as_ref()));
+
+        let cfg_upd = dispatch_tool_with_context(
+            &relay,
+            None,
+            Some(&store),
+            "chrome_stream_config",
+            json!({ "action": "update", "patch": { "idlePauseSec": 30 } }),
+        );
+        assert_eq!(cfg_upd["structuredContent"]["ok"], true);
+        assert!(cfg_upd["structuredContent"].get("settingsPath").is_none());
+        assert!(!cfg_upd.to_string().contains(dir_str.as_ref()));
+
         let bad_cfg = handle_config(
             Some(&store),
             json!({ "action": "update", "patch": { "unknownKey": secret_user_dir } }),
         );
         assert_eq!(bad_cfg["structuredContent"]["ok"], false);
+        assert!(bad_cfg["structuredContent"].get("settingsPath").is_none());
+        assert!(!bad_cfg.to_string().contains(dir_str.as_ref()));
         assert_eq!(
             bad_cfg["structuredContent"]["errorCode"],
             "invalid_settings"

@@ -23,7 +23,7 @@ Complete operational reference for AI agents and power users configuring **Remot
 | `chrome_stream_frame` | `{ targetId?, sinceSeq?, lastFrameHash?, knownTabsHash?, qualityPreset?, rttMs?, waitMs?, forceRefresh? }` | Long-polls for changed JPEG motion frames or crisp settled WebP stills (`crisp: true, format: "webp"`); returns `unchanged: true, imageBytes: 0` when unchanged. |
 | `chrome_stream_input` | `{ targetId?, targetEpoch?, events: [...] }` | Dispatches coalesced mouse, wheel, keyboard, IME, dialog, navigation, tab, and pause/resume actions bound to `(targetId, targetEpoch)`. New tabs default to `chrome://newtab` in the background without stealing macOS window focus. |
 | `chrome_stream_launch` | `{ qualityPreset?, rttMs? }` | Reuses a live endpoint verified against the isolated profile, or starts Separate Chrome (`0700` `<data_dir>/remote-profile`, `--remote-debugging-address=127.0.0.1`), connects in `"remote"` mode, and warms the active tab. |
-| `chrome_stream_config` | `{ action: "get" \| "update", patch?: { ... } }` | Reads or atomically updates `${PLUGIN_DATA}/settings.json` (`0600`, `flock`-locked, preserves unknown keys) and returns `{ ok, settings, settingsPath, settingsGen, settingsError }`. |
+| `chrome_stream_config` | `{ action: "get" \| "update", patch?: { ... } }` | Reads or atomically updates `${PLUGIN_DATA}/settings.json` (`0600`, `flock`-locked, preserves unknown keys) and returns `{ ok, settings, settingsGen, settingsError }`. |
 
 ## 2. Standby vs. Revoke & Separate Chrome
 
