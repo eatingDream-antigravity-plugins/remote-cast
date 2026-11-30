@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The project uses [Semantic Versioning](https://semver.org/) and updates this file automatically via [Release Please](https://github.com/googleapis/release-please) from Conventional Commits.
 
+## [0.8.1](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.8.0...v0.8.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **release:** package README.zh-CN.md and drop dead rules check in install.sh ([#68](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/68)) ([6abfb5d](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/6abfb5d3dc5d427179e2e1581092680c34549b17))
+
 ## [0.8.0](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.7.10...v0.8.0) (2026-11-30)
 
 
