@@ -176,10 +176,13 @@ pub fn is_disconnected_error(msg: &str) -> bool {
         || low.contains("devtoolsactiveport")
 }
 
-pub fn normalize_url(raw: &str) -> String {
+pub fn normalize_url(raw: &str) -> Result<String, &'static str> {
     let s = raw.trim();
     if s.is_empty() {
-        return "about:blank".to_string();
+        return Ok("about:blank".to_string());
+    }
+    if s.chars().any(char::is_control) {
+        return Err("Navigation URL must not contain control characters");
     }
     let low = s.to_ascii_lowercase();
     if low.starts_with("http://")
@@ -187,17 +190,69 @@ pub fn normalize_url(raw: &str) -> String {
         || low.starts_with("chrome://")
         || low.starts_with("about:")
     {
-        return s.to_string();
+        return Ok(s.to_string());
+    }
+    if is_local_filesystem_path(s) {
+        return Err("Local filesystem paths are not allowed in navigation");
     }
     if !s.chars().any(char::is_whitespace) {
         if is_local_or_ip_authority(s) {
-            return format!("http://{s}");
+            return Ok(format!("http://{s}"));
         }
         if looks_like_host(s) {
-            return format!("https://{s}");
+            return Ok(format!("https://{s}"));
         }
     }
-    format!("https://www.google.com/search?q={}", url_encode_query(s))
+    if has_non_web_scheme(s) {
+        return Err("Unsupported or unsafe URL scheme");
+    }
+    Ok(format!(
+        "https://www.google.com/search?q={}",
+        url_encode_query(s)
+    ))
+}
+
+fn is_local_filesystem_path(s: &str) -> bool {
+    if s.starts_with('/') || s.starts_with('\\') {
+        return true;
+    }
+    if let Some(after_tilde) = s.strip_prefix('~') {
+        if after_tilde.is_empty() || after_tilde.starts_with('/') || after_tilde.starts_with('\\') {
+            return true;
+        }
+        if let Some(sep_idx) = after_tilde.find(['/', '\\']) {
+            let user = &after_tilde[..sep_idx];
+            if !user.is_empty() && !user.chars().any(char::is_whitespace) {
+                return true;
+            }
+        }
+    }
+    if s == "."
+        || s == ".."
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with(".\\")
+        || s.starts_with("..\\")
+    {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+fn has_non_web_scheme(s: &str) -> bool {
+    let Some((scheme, _rest)) = s.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 fn split_authority_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
@@ -345,56 +400,86 @@ mod tests {
         assert!(is_disconnected_error("Chrome CDP connection closed"));
 
         assert_eq!(
-            normalize_url("example.com/docs"),
+            normalize_url("example.com/docs").unwrap(),
             "https://example.com/docs"
         );
         assert_eq!(
-            normalize_url("example.com:8443/app"),
+            normalize_url("example.com:8443/app").unwrap(),
             "https://example.com:8443/app"
         );
-        assert_eq!(normalize_url("localhost"), "http://localhost");
-        assert_eq!(normalize_url("localhost:3000"), "http://localhost:3000");
+        assert_eq!(normalize_url("localhost").unwrap(), "http://localhost");
         assert_eq!(
-            normalize_url("localhost:3000/api?x=1"),
+            normalize_url("localhost:3000").unwrap(),
+            "http://localhost:3000"
+        );
+        assert_eq!(
+            normalize_url("localhost:3000/api?x=1").unwrap(),
             "http://localhost:3000/api?x=1"
         );
         assert_eq!(
-            normalize_url("dev.localhost:5173"),
+            normalize_url("dev.localhost:5173").unwrap(),
             "http://dev.localhost:5173"
         );
-        assert_eq!(normalize_url("127.0.0.1"), "http://127.0.0.1");
+        assert_eq!(normalize_url("127.0.0.1").unwrap(), "http://127.0.0.1");
         assert_eq!(
-            normalize_url("127.0.0.1:8080/health"),
+            normalize_url("127.0.0.1:8080/health").unwrap(),
             "http://127.0.0.1:8080/health"
         );
-        assert_eq!(normalize_url("[::1]"), "http://[::1]");
-        assert_eq!(normalize_url("[::1]:5173/ui"), "http://[::1]:5173/ui");
-        assert_eq!(normalize_url("192.0.2.10"), "http://192.0.2.10");
+        assert_eq!(normalize_url("[::1]").unwrap(), "http://[::1]");
         assert_eq!(
-            normalize_url("203.0.113.5:8080/status"),
+            normalize_url("[::1]:5173/ui").unwrap(),
+            "http://[::1]:5173/ui"
+        );
+        assert_eq!(normalize_url("192.0.2.10").unwrap(), "http://192.0.2.10");
+        assert_eq!(
+            normalize_url("203.0.113.5:8080/status").unwrap(),
             "http://203.0.113.5:8080/status"
         );
         assert_eq!(
-            normalize_url("http://127.0.0.1:8080"),
+            normalize_url("http://127.0.0.1:8080").unwrap(),
             "http://127.0.0.1:8080"
         );
         assert_eq!(
-            normalize_url("chrome://inspect/#remote-debugging"),
+            normalize_url("chrome://inspect/#remote-debugging").unwrap(),
             "chrome://inspect/#remote-debugging"
         );
         assert_eq!(
-            normalize_url("rust cdp"),
+            normalize_url("rust cdp").unwrap(),
             "https://www.google.com/search?q=rust%20cdp"
         );
-        assert_eq!(normalize_url("about:blank"), "about:blank");
-        assert!(normalize_url("file:///etc/passwd").starts_with("https://www.google.com/search?q="));
-        assert!(normalize_url("data:text/html,hi").starts_with("https://www.google.com/search?q="));
-        assert!(normalize_url("chrome-extension://abc/page.html")
-            .starts_with("https://www.google.com/search?q="));
-        assert!(normalize_url("view-source:https://example.com")
-            .starts_with("https://www.google.com/search?q="));
-        assert!(
-            normalize_url("javascript:alert(1)").starts_with("https://www.google.com/search?q=")
+        assert_eq!(
+            normalize_url("~alice notes").unwrap(),
+            "https://www.google.com/search?q=~alice%20notes"
         );
+        assert_eq!(
+            normalize_url("~ 1/2 cup flour").unwrap(),
+            "https://www.google.com/search?q=~%201%2F2%20cup%20flour"
+        );
+        assert_eq!(normalize_url("about:blank").unwrap(), "about:blank");
+        for blocked in [
+            "file:///etc/passwd",
+            "  FILE:///etc/passwd",
+            "data:text/html,hi",
+            "  DaTa:text/plain;base64,SGVsbG8=",
+            "chrome-extension://abc/page.html",
+            "view-source:https://example.com",
+            "  View-Source:http://localhost:3000",
+            "javascript:alert(1)",
+            "  JavaScript: void(0)",
+            "/etc/passwd",
+            "~/Documents/secret.txt",
+            "~/My Documents/secret.txt",
+            "~alice/Private Notes/secret.txt",
+            "~alice\\Private Notes\\secret.txt",
+            "./local-file.html",
+            "../parent/secret.json",
+            "C:\\Windows\\System32\\drivers\\etc\\hosts",
+            "D:/private/notes.txt",
+        ] {
+            assert!(
+                normalize_url(blocked).is_err(),
+                "expected {blocked:?} to be rejected without Google Search egress"
+            );
+        }
     }
 }

@@ -18,9 +18,9 @@ UNINSTALL=0
 RELOAD_MODE="auto"
 
 is_single_line_match() {
-  _val="$1"
-  _re="$2"
-  awk -v val="$_val" -v re="$_re" 'BEGIN {
+  _ISM_VAL="$1" _ISM_RE="$2" awk 'BEGIN {
+    val = ENVIRON["_ISM_VAL"];
+    re = ENVIRON["_ISM_RE"];
     if (index(val, "\n") > 0 || index(val, "\r") > 0) exit 1;
     if (val ~ re) exit 0;
     exit 1;
@@ -138,7 +138,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
   CANON_HOME="$(canonicalize_path "${HOME:-/}")"
   CANON_PLUGINS="$(canonicalize_path "$PLUGINS_DIR")"
   case "$CANON_INSTALL_DIR" in
-    ""|"/"|"$CANON_HOME"|"$CANON_PLUGINS"|"/Users"|"/home"|"/tmp"|"/var"|"/etc"|"/usr")
+    ""|"/"|"$CANON_HOME"|"$CANON_PLUGINS"|"/Users"|"/home"|"/tmp"|"/var"|"/etc"|"/usr"|"/usr/bin"|"/usr/sbin"|"/usr/lib"|"/lib"|"/lib64"|"/private"|"/private/tmp"|"/private/var"|"/private/etc"|"/bin"|"/sbin"|"/opt"|"/System"|"/Library"|"/Applications")
       echo "error: refusing to remove unsafe directory: ${INSTALL_DIR}" >&2
       exit 1
       ;;
@@ -216,7 +216,7 @@ curl -fsSL -o "${TMP_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
 curl -fsSL -o "${TMP_DIR}/${ARCHIVE}.sha256" "${BASE_URL}/${ARCHIVE}.sha256"
 
 EXPECTED_SHA="$(awk 'NR==1 {print $1; exit}' "${TMP_DIR}/${ARCHIVE}.sha256" | tr -d '\r\n')"
-if ! is_single_line_match "$EXPECTED_SHA" '^[0-9a-fA-F]{64}$'; then
+if [ "${#EXPECTED_SHA}" -ne 64 ] || ! is_single_line_match "$EXPECTED_SHA" '^[0-9a-fA-F]+$'; then
   echo "error: invalid SHA256 checksum format" >&2
   exit 1
 fi
@@ -247,8 +247,24 @@ mkdir -p "$STAGE_DIR"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$STAGE_DIR"
 
 ensure_no_symlink "$INSTALL_DIR"
-for _sub in "" "/bin" "/panel" "/panel/dist" "/skills" "/skills/chrome-stream" "/assets" "/docs"; do
+for _sub in "" "/bin" "/panel" "/panel/dist" "/skills" "/skills/chrome-stream" "/rules" "/assets" "/docs"; do
   ensure_no_symlink "${INSTALL_DIR}${_sub}"
+done
+for _leaf in \
+  "bin/chrome-stream-mcp" \
+  "panel/dist/panel.html" \
+  "plugin.json" \
+  "mcp_config.json" \
+  "skills/chrome-stream/SKILL.md" \
+  "rules/AGENTS.md" \
+  "assets/logo.svg" \
+  "docs/ai-guide.md" \
+  "llms.txt" \
+  "LICENSE" \
+  "README.md"
+do
+  ensure_no_symlink "${INSTALL_DIR}/${_leaf}"
+  ensure_no_symlink "${INSTALL_DIR}/${_leaf}.new.$$"
 done
 mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/panel/dist" "${INSTALL_DIR}/skills/chrome-stream" "${INSTALL_DIR}/assets" "${INSTALL_DIR}/docs"
 
@@ -276,16 +292,17 @@ reload_host() {
   fi
   if [ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ]; then
     LS_ADDR="${ANTIGRAVITY_LS_ADDRESS:-localhost:5387}"
-    if ! is_single_line_match "$LS_ADDR" '^(localhost|127\.0\.0\.1|\[::1\]):[0-9]{1,5}$'; then
+    if ! is_single_line_match "$LS_ADDR" '^(localhost|127\.0\.0\.1|\[::1\]):[0-9][0-9]?[0-9]?[0-9]?[0-9]?$'; then
       echo "Note: ignoring unsafe ANTIGRAVITY_LS_ADDRESS; restart the MCP server from Customizations > Installed."
       return 0
     fi
     LS_PORT="${LS_ADDR##*:}"
-    if [ "$LS_PORT" -lt 1 ] || [ "$LS_PORT" -gt 65535 ]; then
+    if [ "${#LS_PORT}" -lt 1 ] || [ "${#LS_PORT}" -gt 5 ] || [ "$LS_PORT" -lt 1 ] || [ "$LS_PORT" -gt 65535 ]; then
       echo "Note: ignoring invalid ANTIGRAVITY_LS_ADDRESS port; restart the MCP server from Customizations > Installed."
       return 0
     fi
-    if ! awk -v t="$ANTIGRAVITY_CSRF_TOKEN" 'BEGIN {
+    if ! _CSRF="$ANTIGRAVITY_CSRF_TOKEN" awk 'BEGIN {
+      t = ENVIRON["_CSRF"];
       if (t == "" || t ~ /[\001-\037\177"\\]/) exit 1;
       exit 0;
     }'; then
@@ -293,7 +310,7 @@ reload_host() {
       return 0
     fi
     if printf 'header = "Content-Type: application/json"\nheader = "x-codeium-csrf-token: %s"\n' "${ANTIGRAVITY_CSRF_TOKEN}" | \
-      curl -sfg --connect-timeout 2 --max-time 5 -K - \
+      curl -sfg --noproxy '*' --connect-timeout 2 --max-time 5 -K - \
       -d "{\"serverName\":\"${MCP_SERVER_NAME}\"}" \
       "http://${LS_ADDR}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" >/dev/null 2>&1; then
       echo "Refreshed MCP server (${MCP_SERVER_NAME}) in Antigravity."

@@ -461,7 +461,8 @@ impl InputDispatcher {
                         }
                     }
                     "navigate" => {
-                        let url = normalize_url(ev.url.as_deref().unwrap_or("about:blank"));
+                        let url = normalize_url(ev.url.as_deref().unwrap_or("about:blank"))
+                            .map_err(CdpError::new)?;
                         client.send_cdp(
                             "Page.navigate",
                             json!({ "url": url }),
@@ -614,7 +615,7 @@ impl InputDispatcher {
     fn open_tab(client: &Arc<CdpClient>, url: Option<&str>) -> Result<(), CdpError> {
         let default_url = client.default_new_tab_url();
         let raw_url = url.map(str::trim).filter(|s| !s.is_empty());
-        let target_url = normalize_url(raw_url.unwrap_or(&default_url));
+        let target_url = normalize_url(raw_url.unwrap_or(&default_url)).map_err(CdpError::new)?;
         let created = client.send_cdp(
             "Target.createTarget",
             json!({ "url": target_url, "background": true }),

@@ -1038,4 +1038,83 @@ describe("Remote Cast panel kit invariants & Wave 2 regressions", () => {
       rb.cleanup();
     }
   });
+
+  it("caps flIn input batches at 256 events and flushes the queued remainder in order", async () => {
+    const h = bootPanel(
+      {
+        connected: true,
+        connectionMode: "personal",
+        tabs: [{ targetId: "t1", title: "Home", url: "https://a.test" }],
+        activeTargetId: "t1",
+        epoch: 1,
+      },
+      { deferConnect: true }
+    );
+    try {
+      const inFlight: Array<{ id: number; name: string; args: Record<string, any> }> = [];
+      const origPost = h.win.parent.postMessage.bind(h.win.parent);
+      h.win.parent.postMessage = (msg: PostedMessage) => {
+        origPost(msg);
+        if (msg.method === "tools/call" && typeof msg.id === "number") {
+          inFlight.push({ id: msg.id, name: msg.params?.name || "", args: msg.params?.arguments || {} });
+        }
+      };
+      const reply = (req: { id: number }, sc: Record<string, unknown>) => {
+        h.msgHandler({
+          source: h.win.parent,
+          data: { jsonrpc: "2.0", id: req.id, result: { structuredContent: sc } },
+        });
+      };
+
+      h.resolveConnect();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(inFlight[0]?.name, "chrome_stream_frame");
+      reply(inFlight.shift()!, { connected: true, activeTargetId: "t1", changed: false, unchanged: true });
+      await new Promise((r) => setTimeout(r, 10));
+
+      const st = h.els.get("st")!;
+      const kd = st.listeners.get("keydown")![0]!;
+      // Start an in-flight input request with 1 key event so subsequent events queue in qIn
+      kd({ key: "Enter", target: st, preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(inFlight.length, 1);
+      assert.equal(inFlight[0]!.name, "chrome_stream_input");
+      assert.equal(inFlight[0]!.args.events.length, 1);
+
+      // Queue 300 non-coalescing alternating "a"/"b" key events while input #1 is pending
+      const expectedKeys: string[] = [];
+      for (let i = 0; i < 300; i++) {
+        const k = i % 2 === 0 ? "a" : "b";
+        expectedKeys.push(k);
+        kd({ key: k, target: st, preventDefault() {} });
+      }
+
+      // Resolve input #1 -> flIn must cap batch #2 at 256 events (MAX_INPUT_BATCH_EVENTS)
+      reply(inFlight.shift()!, { ok: true, connected: true, activeTargetId: "t1" });
+      await new Promise((r) => setTimeout(r, 15));
+      const batch2 = inFlight.find((r) => r.name === "chrome_stream_input");
+      assert.ok(batch2, "expected second input batch after first resolves");
+      assert.equal(batch2.args.events.length, 256, "batch #2 must be capped at 256 events");
+
+      // Drain any frame poll if queued ahead/after, then resolve batch #2 -> batch #3 flushes remaining 44 events
+      inFlight.splice(inFlight.indexOf(batch2), 1);
+      reply(batch2, { ok: true, connected: true, activeTargetId: "t1" });
+      await new Promise((r) => setTimeout(r, 15));
+      while (inFlight.length > 0 && inFlight[0]!.name !== "chrome_stream_input") {
+        reply(inFlight.shift()!, { connected: true, activeTargetId: "t1", changed: false, unchanged: true });
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const batch3 = inFlight.find((r) => r.name === "chrome_stream_input");
+      assert.ok(batch3, "expected third input batch with remainder");
+      assert.equal(batch3.args.events.length, 44, "batch #3 must contain all 44 remaining events");
+
+      const dispatchedKeys = [
+        ...batch2.args.events.map((e: { key: string }) => e.key),
+        ...batch3.args.events.map((e: { key: string }) => e.key),
+      ];
+      assert.deepEqual(dispatchedKeys, expectedKeys, "all 300 queued events must flush in exact order");
+    } finally {
+      h.cleanup();
+    }
+  });
 });
