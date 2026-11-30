@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The project uses [Semantic Versioning](https://semver.org/) and updates this file automatically via [Release Please](https://github.com/googleapis/release-please) from Conventional Commits.
 
+## [0.7.10](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.7.9...v0.7.10) (2026-11-30)
+
+
+### Bug Fixes
+
+* remove non-essential checksum verification, sync kit v0.4.8, and prune stale docs ([#63](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/63)) ([3c505f3](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/3c505f34c6a2b0d3fbc08614237ce7668f2551f6))
+
 ## [0.7.9](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.7.8...v0.7.9) (2026-11-30)
 
 
