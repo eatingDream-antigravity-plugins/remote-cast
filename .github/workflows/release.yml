@@ -105,13 +105,13 @@ jobs:
           mkdir -p "$stage/bin" "$stage/panel/dist" "$stage/skills/chrome-stream" "$stage/assets" "$stage/docs"
           install -m 0755 "$bin" "$stage/bin/chrome-stream-mcp"
           cp panel/dist/panel.html "$stage/panel/dist/panel.html"
-          cp plugin.json mcp_config.json LICENSE README.md llms.txt "$stage/"
+          cp plugin.json mcp_config.json LICENSE README.md README.zh-CN.md llms.txt "$stage/"
           cp docs/ai-guide.md "$stage/docs/ai-guide.md"
           cp skills/chrome-stream/SKILL.md "$stage/skills/chrome-stream/SKILL.md"
           cp assets/logo.svg "$stage/assets/logo.svg"
           tar -C "$stage" -czf "$archive" \
             bin/chrome-stream-mcp panel/dist/panel.html plugin.json mcp_config.json \
-            skills/chrome-stream/SKILL.md assets/logo.svg docs/ai-guide.md llms.txt LICENSE README.md
+            skills/chrome-stream/SKILL.md assets/logo.svg docs/ai-guide.md llms.txt LICENSE README.md README.zh-CN.md
       - name: Upload Linux release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -161,13 +161,13 @@ jobs:
             mkdir -p "$stage/bin" "$stage/panel/dist" "$stage/skills/chrome-stream" "$stage/assets" "$stage/docs"
             install -m 0755 "$bin" "$stage/bin/chrome-stream-mcp"
             cp panel/dist/panel.html "$stage/panel/dist/panel.html"
-            cp plugin.json mcp_config.json LICENSE README.md llms.txt "$stage/"
+            cp plugin.json mcp_config.json LICENSE README.md README.zh-CN.md llms.txt "$stage/"
             cp docs/ai-guide.md "$stage/docs/ai-guide.md"
             cp skills/chrome-stream/SKILL.md "$stage/skills/chrome-stream/SKILL.md"
             cp assets/logo.svg "$stage/assets/logo.svg"
             COPYFILE_DISABLE=1 tar -C "$stage" -czf "$archive" \
               bin/chrome-stream-mcp panel/dist/panel.html plugin.json mcp_config.json \
-              skills/chrome-stream/SKILL.md assets/logo.svg docs/ai-guide.md llms.txt LICENSE README.md
+              skills/chrome-stream/SKILL.md assets/logo.svg docs/ai-guide.md llms.txt LICENSE README.md README.zh-CN.md
             rm -rf "$stage"
           done
       - name: Upload macOS release assets

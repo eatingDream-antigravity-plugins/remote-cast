@@ -53,6 +53,7 @@ fn setup_fake_release_fixture(root: &Path, version: &str) -> (PathBuf, PathBuf, 
     fs::write(stage.join("llms.txt"), "llms\n").unwrap();
     fs::write(stage.join("LICENSE"), "MIT\n").unwrap();
     fs::write(stage.join("README.md"), "# README\n").unwrap();
+    fs::write(stage.join("README.zh-CN.md"), "# 中文说明\n").unwrap();
 
     let archive = root.join(format!(
         "chrome-stream-mcp-{version}-{}.tar.gz",
@@ -189,6 +190,10 @@ fn install_script_uses_curl_config_stdin_and_guards_ls_addr_version_and_symlinks
             .lines()
             .any(|l| l.starts_with("ARGV:") && l.contains(csrf_val)));
         assert!(log_body.contains(&format!("header = \"x-codeium-csrf-token: {csrf_val}\"")));
+        assert_eq!(
+            fs::read_to_string(dest.join("README.zh-CN.md")).unwrap(),
+            "# 中文说明\n"
+        );
     }
 
     // 2. Non-loopback / gawk-unescaped / tampered / newline-injected ANTIGRAVITY_LS_ADDRESS or CSRF must NOT invoke curl RefreshMcpServers
