@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The project uses [Semantic Versioning](https://semver.org/) and updates this file automatically via [Release Please](https://github.com/googleapis/release-please) from Conventional Commits.
 
+## [0.7.9](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.7.8...v0.7.9) (2026-11-30)
+
+
+### Bug Fixes
+
+* **kit:** sync agy-mcp-kit v0.4.7 inline auto-resize ([#61](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/61)) ([ccc4f35](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/ccc4f35990d1608b698042afbe312f3d5ab9dc33))
+
 ## [0.7.8](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.7.7...v0.7.8) (2026-11-30)
 
 
