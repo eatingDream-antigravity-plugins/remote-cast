@@ -219,7 +219,7 @@ mkdir -p "$STAGE_DIR"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$STAGE_DIR"
 
 ensure_no_symlink "$INSTALL_DIR"
-for _sub in "" "/bin" "/panel" "/panel/dist" "/skills" "/skills/chrome-stream" "/rules" "/assets" "/docs"; do
+for _sub in "" "/bin" "/panel" "/panel/dist" "/skills" "/skills/chrome-stream" "/assets" "/docs"; do
   ensure_no_symlink "${INSTALL_DIR}${_sub}"
 done
 for _leaf in \
@@ -228,12 +228,12 @@ for _leaf in \
   "plugin.json" \
   "mcp_config.json" \
   "skills/chrome-stream/SKILL.md" \
-  "rules/AGENTS.md" \
   "assets/logo.svg" \
   "docs/ai-guide.md" \
   "llms.txt" \
   "LICENSE" \
-  "README.md"
+  "README.md" \
+  "README.zh-CN.md"
 do
   ensure_no_symlink "${INSTALL_DIR}/${_leaf}"
   ensure_no_symlink "${INSTALL_DIR}/${_leaf}.new.$$"
@@ -256,6 +256,9 @@ if [ -f "${STAGE_DIR}/llms.txt" ]; then
 fi
 install_staged_file "${STAGE_DIR}/LICENSE" "${INSTALL_DIR}/LICENSE" 0644
 install_staged_file "${STAGE_DIR}/README.md" "${INSTALL_DIR}/README.md" 0644
+if [ -f "${STAGE_DIR}/README.zh-CN.md" ]; then
+  install_staged_file "${STAGE_DIR}/README.zh-CN.md" "${INSTALL_DIR}/README.zh-CN.md" 0644
+fi
 
 reload_host() {
   if [ "$RELOAD_MODE" = "none" ]; then
