@@ -138,7 +138,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
   CANON_HOME="$(canonicalize_path "${HOME:-/}")"
   CANON_PLUGINS="$(canonicalize_path "$PLUGINS_DIR")"
   case "$CANON_INSTALL_DIR" in
-    ""|"/"|"$CANON_HOME"|"$CANON_PLUGINS"|"/Users"|"/home"|"/tmp"|"/var"|"/etc"|"/usr"|"/private"|"/private/tmp"|"/private/var"|"/private/etc"|"/bin"|"/sbin"|"/opt"|"/System"|"/Library"|"/Applications")
+    ""|"/"|"$CANON_HOME"|"$CANON_PLUGINS"|"/Users"|"/home"|"/tmp"|"/var"|"/etc"|"/usr"|"/usr/bin"|"/usr/sbin"|"/usr/lib"|"/lib"|"/lib64"|"/private"|"/private/tmp"|"/private/var"|"/private/etc"|"/bin"|"/sbin"|"/opt"|"/System"|"/Library"|"/Applications")
       echo "error: refusing to remove unsafe directory: ${INSTALL_DIR}" >&2
       exit 1
       ;;
@@ -310,7 +310,7 @@ reload_host() {
       return 0
     fi
     if printf 'header = "Content-Type: application/json"\nheader = "x-codeium-csrf-token: %s"\n' "${ANTIGRAVITY_CSRF_TOKEN}" | \
-      curl -sfg --connect-timeout 2 --max-time 5 -K - \
+      curl -sfg --noproxy '*' --connect-timeout 2 --max-time 5 -K - \
       -d "{\"serverName\":\"${MCP_SERVER_NAME}\"}" \
       "http://${LS_ADDR}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" >/dev/null 2>&1; then
       echo "Refreshed MCP server (${MCP_SERVER_NAME}) in Antigravity."

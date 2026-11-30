@@ -198,6 +198,7 @@ fn install_script_uses_curl_config_stdin_and_guards_ls_addr_version_and_symlinks
             log_body.contains(&format!("http://{valid_addr}/")),
             "expected RefreshMcpServers call to {valid_addr}, got: {log_body}"
         );
+        assert!(log_body.contains("--noproxy *"));
         assert!(log_body.contains("--connect-timeout 2 --max-time 5 -K -"));
         assert!(!log_body.contains(&format!("-H x-codeium-csrf-token: {csrf_val}")));
         assert!(!log_body
@@ -306,8 +307,15 @@ fn install_script_uses_curl_config_stdin_and_guards_ls_addr_version_and_symlinks
         "/tmp/.".to_string(),
         "/var/.".to_string(),
         "/etc/.".to_string(),
+        "/bin/.".to_string(),
+        "/sbin/.".to_string(),
+        "/usr/bin".to_string(),
+        "/usr/sbin".to_string(),
         "/private/tmp".to_string(),
         "/private".to_string(),
+        "/bin/.".to_string(),
+        "/sbin/.".to_string(),
+        "/usr/bin".to_string(),
     ] {
         let u_out = Command::new("sh")
             .arg(&script)

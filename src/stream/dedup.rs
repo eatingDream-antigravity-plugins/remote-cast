@@ -216,14 +216,16 @@ fn is_local_filesystem_path(s: &str) -> bool {
     if s.starts_with('/') || s.starts_with('\\') {
         return true;
     }
-    if s == "~"
-        || s.starts_with("~/")
-        || s.starts_with("~\\")
-        || (s.starts_with('~')
-            && !s.chars().any(char::is_whitespace)
-            && (s.contains('/') || s.contains('\\')))
-    {
-        return true;
+    if let Some(after_tilde) = s.strip_prefix('~') {
+        if after_tilde.is_empty() || after_tilde.starts_with('/') || after_tilde.starts_with('\\') {
+            return true;
+        }
+        if let Some(sep_idx) = after_tilde.find(['/', '\\']) {
+            let user = &after_tilde[..sep_idx];
+            if !user.is_empty() && !user.chars().any(char::is_whitespace) {
+                return true;
+            }
+        }
     }
     if s == "."
         || s == ".."
@@ -445,6 +447,14 @@ mod tests {
             normalize_url("rust cdp").unwrap(),
             "https://www.google.com/search?q=rust%20cdp"
         );
+        assert_eq!(
+            normalize_url("~alice notes").unwrap(),
+            "https://www.google.com/search?q=~alice%20notes"
+        );
+        assert_eq!(
+            normalize_url("~ 1/2 cup flour").unwrap(),
+            "https://www.google.com/search?q=~%201%2F2%20cup%20flour"
+        );
         assert_eq!(normalize_url("about:blank").unwrap(), "about:blank");
         for blocked in [
             "file:///etc/passwd",
@@ -458,6 +468,9 @@ mod tests {
             "  JavaScript: void(0)",
             "/etc/passwd",
             "~/Documents/secret.txt",
+            "~/My Documents/secret.txt",
+            "~alice/Private Notes/secret.txt",
+            "~alice\\Private Notes\\secret.txt",
             "./local-file.html",
             "../parent/secret.json",
             "C:\\Windows\\System32\\drivers\\etc\\hosts",
