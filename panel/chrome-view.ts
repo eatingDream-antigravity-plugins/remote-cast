@@ -676,7 +676,7 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
     });
     ck(doc, (e: Event) => { const el = e[K_TR] as Element | null; if (popOn && !el?.closest?.("#pp,#bq")) setPop(false); if (setOn && !el?.closest?.("#sw,#bg,#bg0")) setSet(false); });
     on(doc, K_KD, (e: KeyboardEvent) => {
-      if (embedded && !(e[K_TR] as Element | null)?.closest?.(".rc-scope")) return;
+      if (embedded && !root.contains?.(e[K_TR] as Node | null)) return;
       if ((e.metaKey || e.ctrlKey) && low(e.key) === "l" && S.on && !isSb) { pd(e); D.ui[K_FC](); D.ui.select(); }
       else if (e.key === K_ES && (popOn || setOn)) { pd(e); (popOn ? (setPop(false), D.bq) : (setSet(false), S.on && !isSb ? D.bg : D.bg0))[K_FC](); }
     });

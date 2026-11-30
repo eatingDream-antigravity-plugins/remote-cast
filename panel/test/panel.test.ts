@@ -54,6 +54,7 @@ interface MockElement {
   replaceChildren(...items: Array<MockElement | null>): void;
   insertBefore(it: MockElement | null): MockElement | null;
   remove(): void;
+  contains(x: MockElement | null): boolean;
   closest(): null;
   focus(): void;
   select(): void;
@@ -160,6 +161,7 @@ function bootPanel(
       replaceChildren(...items: Array<MockElement & { __frag?: boolean }>) { kids.length = 0; node.append(...items); },
       insertBefore(it: MockElement | null) { if (it) kids.push(it); return it; },
       remove() {},
+      contains(x: MockElement | null): boolean { return !!x && (x === node || kids.some((c) => c.contains(x))); },
       closest() { return null; },
       focus() {},
       select() {},
@@ -1336,7 +1338,7 @@ describe("Remote Cast panel kit invariants & Wave 2 regressions", () => {
         querySelector() { return mk(); }, querySelectorAll() { return []; },
         append(...xs) { for (const x of xs) if (x) kids.push(x); }, appendChild(x) { if (x) kids.push(x); return x; },
         replaceChildren(...xs) { kids.length = 0; n.append(...xs); }, insertBefore(x) { if (x) kids.push(x); return x; },
-        remove() {}, closest() { return null; }, focus() {}, select() {}, getContext() { return { drawImage() {} }; },
+        remove() {}, contains(x) { return !!x && (x === n || kids.some((c) => c.contains(x))); }, closest() { return null; }, focus() {}, select() {}, getContext() { return { drawImage() {} }; },
         getBoundingClientRect() { return { left: 0, right: 400, top: 0, bottom: 300, width: 400, height: 300 }; },
       };
       return n;
