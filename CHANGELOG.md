@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The project uses [Semantic Versioning](https://semver.org/) and updates this file automatically via [Release Please](https://github.com/googleapis/release-please) from Conventional Commits.
 
+## [0.7.8](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.7.7...v0.7.8) (2026-11-30)
+
+
+### Bug Fixes
+
+* **settings:** clear settingsError when original file is restored after symlink error ([#59](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/59)) ([ff941c3](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/ff941c3666cc963d99ed642bdbeb34dc1beac7d3))
+
 ## [0.7.7](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.7.6...v0.7.7) (2026-11-30)
 
 
