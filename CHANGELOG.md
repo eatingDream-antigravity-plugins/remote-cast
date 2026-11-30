@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The project uses [Semantic Versioning](https://semver.org/) and updates this file automatically via [Release Please](https://github.com/googleapis/release-please) from Conventional Commits.
 
+## [0.7.7](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.7.6...v0.7.7) (2026-11-30)
+
+
+### Bug Fixes
+
+* harden URL/settings privacy, portable awk installer, and 256-event batching ([#57](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/57)) ([8c2afed](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/8c2afed5317e7e51fe42b7bb2fead291e022ee9e))
+
 ## [0.7.6](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.7.5...v0.7.6) (2026-11-29)
 
 
