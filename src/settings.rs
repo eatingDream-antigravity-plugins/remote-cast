@@ -199,6 +199,13 @@ struct FileFingerprint {
     ino: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadedIdentity {
+    Missing,
+    File(FileFingerprint),
+    InspectError,
+}
+
 fn open_settings_file(path: &Path) -> io::Result<(File, fs::Metadata)> {
     let file = OpenOptions::new()
         .read(true)
@@ -276,7 +283,7 @@ pub fn abbreviate_home_path(path: &Path) -> String {
 
 struct SettingsState {
     settings: Settings,
-    fingerprint: Option<FileFingerprint>,
+    identity: LoadedIdentity,
     gen: u64,
     error: Option<String>,
 }
@@ -301,7 +308,7 @@ impl SettingsStore {
             display_path,
             state: Mutex::new(SettingsState {
                 settings: Settings::default(),
-                fingerprint: None,
+                identity: LoadedIdentity::Missing,
                 gen: 1,
                 error: None,
             }),
@@ -314,26 +321,27 @@ impl SettingsStore {
     /// Fail-closed on live syntax/validation errors: keeps last-known-good settings and sets
     /// `settingsError` without overwriting or quarantining the file on disk.
     pub fn reload_if_changed(&self) -> bool {
-        let fp = match read_fingerprint(&self.path) {
-            Ok(fp) => fp,
-            Err(_) => {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let next_identity = match read_fingerprint(&self.path) {
+            Ok(Some(fp)) => LoadedIdentity::File(fp),
+            Ok(None) => LoadedIdentity::Missing,
+            Err(_) => LoadedIdentity::InspectError,
+        };
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.identity == next_identity {
+            return false;
+        }
+        st.identity = next_identity;
+        match next_identity {
+            LoadedIdentity::InspectError => {
                 let changed = st.error.as_deref() != Some("invalid_settings");
                 if changed {
                     st.error = Some("invalid_settings".to_string());
                     st.gen += 1;
                 }
-                return changed;
+                changed
             }
-        };
-
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.fingerprint == fp {
-            return false;
-        }
-        st.fingerprint = fp;
-        match fp {
-            None => {
+            LoadedIdentity::Missing => {
                 let changed = st.settings != Settings::default() || st.error.is_some();
                 st.settings = Settings::default();
                 st.error = None;
@@ -342,7 +350,7 @@ impl SettingsStore {
                 }
                 changed
             }
-            Some(_) => match read_settings_file(&self.path) {
+            LoadedIdentity::File(_) => match read_settings_file(&self.path) {
                 Ok((_, next)) => {
                     let changed = st.settings != next || st.error.is_some();
                     st.settings = next;
@@ -511,10 +519,14 @@ impl SettingsStore {
             return Err(format!("Failed writing settings.json: {err}"));
         }
 
-        let fp = read_fingerprint(&self.path).ok().flatten();
+        let identity = match read_fingerprint(&self.path) {
+            Ok(Some(fp)) => LoadedIdentity::File(fp),
+            Ok(None) => LoadedIdentity::Missing,
+            Err(_) => LoadedIdentity::InspectError,
+        };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.settings = next;
-        st.fingerprint = fp;
+        st.identity = identity;
         st.error = None;
         st.gen += 1;
         let out = json!({
@@ -654,14 +666,39 @@ mod tests {
         assert!(!store.reload_if_changed());
         assert!(store.snapshot().get("settingsError").is_none());
 
-        // Symlink settings.json is rejected via O_NOFOLLOW
+        // Symlink settings.json is rejected via O_NOFOLLOW; restoring original file (same inode/mtime/size) clears error.
+        let saved = dir.join("saved.json");
         let target = dir.join("real.json");
         fs::write(&target, "{\"lang\":\"zh-CN\"}\n").unwrap();
-        fs::remove_file(&settings_path).unwrap();
+        fs::rename(&settings_path, &saved).unwrap();
         symlink(&target, &settings_path).unwrap();
         assert!(store.reload_if_changed());
         assert_eq!(store.snapshot()["settingsError"], "invalid_settings");
         assert_eq!(store.current().lang, "en");
+        // Repeated polls while symlink stays in place do not churn settingsGen.
+        let gen_during_err = store.snapshot()["settingsGen"].as_u64().unwrap();
+        assert!(!store.reload_if_changed());
+        assert_eq!(
+            store.snapshot()["settingsGen"].as_u64().unwrap(),
+            gen_during_err
+        );
+
+        // Restoring the exact original file by rename clears settingsError immediately.
+        fs::remove_file(&settings_path).unwrap();
+        fs::rename(&saved, &settings_path).unwrap();
+        assert!(store.reload_if_changed());
+        assert!(store.snapshot().get("settingsError").is_none());
+        assert_eq!(store.current().lang, "en");
+
+        // Replacing with symlink and then deleting it reverts cleanly to defaults without stale error.
+        fs::remove_file(&settings_path).unwrap();
+        symlink(&target, &settings_path).unwrap();
+        assert!(store.reload_if_changed());
+        assert_eq!(store.snapshot()["settingsError"], "invalid_settings");
+        fs::remove_file(&settings_path).unwrap();
+        assert!(store.reload_if_changed());
+        assert!(store.snapshot().get("settingsError").is_none());
+        assert_eq!(store.current(), Settings::default());
 
         let _ = fs::remove_dir_all(&dir);
     }
