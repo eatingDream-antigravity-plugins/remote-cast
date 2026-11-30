@@ -68,20 +68,6 @@ fn setup_fake_release_fixture(root: &Path, version: &str) -> (PathBuf, PathBuf, 
         .unwrap();
     assert!(tar_status.success());
 
-    let sha_out = if Command::new("shasum").arg("--version").output().is_ok() {
-        Command::new("shasum")
-            .args(["-a", "256"])
-            .arg(&archive)
-            .output()
-            .unwrap()
-    } else {
-        Command::new("sha256sum").arg(&archive).output().unwrap()
-    };
-    assert!(sha_out.status.success());
-    let sha_line = String::from_utf8(sha_out.stdout).unwrap();
-    let sha_file = root.join("archive.sha256");
-    fs::write(&sha_file, sha_line).unwrap();
-
     let mock_bin = root.join("mock_bin");
     fs::create_dir_all(&mock_bin).unwrap();
     let curl_log = root.join("curl.log");
@@ -115,13 +101,11 @@ case "$*" in
 esac
 if [ -n "$out" ]; then
   case "$out" in
-    *.sha256) cp "{sha}" "$out" ;;
     *.tar.gz) cp "{arc}" "$out" ;;
   esac
 fi
 "#,
             log = curl_log.display(),
-            sha = sha_file.display(),
             arc = archive.display(),
         ),
     )

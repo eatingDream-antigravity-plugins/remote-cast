@@ -46,7 +46,7 @@ Remote Cast streams a Chrome tab into the side panel so you can watch and steer 
 curl -fsSL https://raw.githubusercontent.com/eatingDream-antigravity-plugins/remote-cast/main/scripts/install.sh | sh
 ```
 
-<sub>Verifies SHA-256 checksums, installs into <code>~/.gemini/config/plugins/chrome-stream-mcp</code>, and hot-reloads the MCP server automatically inside Antigravity (use <code>--reload</code> outside Antigravity or <code>--no-reload</code> to skip). Uninstall anytime with <code>--uninstall</code>.</sub>
+<sub>Installs into <code>~/.gemini/config/plugins/chrome-stream-mcp</code> and hot-reloads the MCP server automatically inside Antigravity (use <code>--reload</code> outside Antigravity or <code>--no-reload</code> to skip). Uninstall anytime with <code>--uninstall</code>.</sub>
 
 ### 2. Connect Chrome
 

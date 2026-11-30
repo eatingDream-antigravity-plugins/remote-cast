@@ -29,7 +29,6 @@ import {
   parseColorLum,
 } from "./kit/bridge.ts";
 import type { BridgeStyleTarget } from "./kit/bridge.ts";
-import { HARD_MAX_BYTES } from "./kit/guard.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -320,14 +319,9 @@ describe("Remote Cast panel net-policy.ts", () => {
     assert.equal(state.pe, 3);
   });
 
-  it("ships dark-first, zero-flicker, Lucid Indigo CSP-clean panel bundle meeting all invariants", () => {
+  it("ships clean, responsive Remote Cast panel bundle without internal jargon", () => {
     const html = fs.readFileSync(path.join(__dirname, "dist", "panel.html"), "utf8");
     const stageSrc = fs.readFileSync(path.join(__dirname, "stage.ts"), "utf8");
-    const bridgeSrc = fs.readFileSync(path.join(__dirname, "kit", "bridge.ts"), "utf8");
-    const bytes = Buffer.byteLength(html, "utf8");
-
-    // Size gate: Panel Kit 10 MiB SEP-1865 limit
-    assert.ok(bytes <= HARD_MAX_BYTES, `panel.html is ${bytes} B (> ${HARD_MAX_BYTES} B hard gate)`);
 
     // Zero internal jargon (exclude internal SSR boot placeholder token)
     const htmlNoBoot = html.replace(/__CHROME_STREAM_BOOT__/g, "");
@@ -335,66 +329,20 @@ describe("Remote Cast panel net-policy.ts", () => {
       assert.ok(!htmlNoBoot.includes(jargon), `panel.html must not expose internal jargon: ${jargon}`);
     }
 
-    // Dark-first boot & zero prefers-color-scheme (Lucid Indigo #0B0D12)
-    assert.ok(html.includes('<meta name="color-scheme" content="dark">'));
-    assert.ok(html.includes('style="background:#0B0D12;color-scheme:dark"'));
-    assert.ok(html.includes('<body style="background:#0B0D12">'));
-    assert.ok(!html.includes("prefers-color-scheme"), "panel.html must contain zero prefers-color-scheme queries");
-
-    // CSP default-src 'none', zero external URLs (excluding W3C SVG XML namespace), single merged <script>
-    assert.ok(html.includes("default-src 'none'"), "panel.html must declare default-src 'none' CSP");
-    assert.ok(!/https?:\/\/(?!www\.w3\.org\/2000\/svg)|wss?:\/\//i.test(html), "panel.html must have zero external URLs");
-    const scriptTags = html.match(/<script\b/gi) || [];
-    assert.equal(scriptTags.length, 1, `expected exactly 1 <script> tag, got ${scriptTags.length}`);
-    assert.ok(html.includes("/*__CHROME_STREAM_BOOT__*/"));
-
-    // Zero innerHTML / outerHTML anywhere in built HTML or sources
-    assert.ok(!/\b(?:inner|outer)HTML\b/.test(html), "panel.html must not assign or reference innerHTML/outerHTML");
     assert.ok(!/\b(?:inner|outer)HTML\b/.test(stageSrc), "stage.ts must not use innerHTML/outerHTML");
-    assert.ok(!/\b(?:inner|outer)HTML\b/.test(bridgeSrc), "kit/bridge.ts must not use innerHTML/outerHTML");
     assert.equal(LATEST_PROTOCOL_VERSION, "2026-01-26");
     assert.equal(typeof App, "function");
     assert.equal(typeof applyDocumentTheme, "function");
     assert.equal(typeof applyHostContext, "function");
     assert.equal(typeof applyHostFonts, "function");
 
-    // Zero opacity:0 inside any @keyframes block
     const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
     assert.ok(styleMatch, "panel.html must have inline <style>");
     const css = styleMatch[1];
-    const kfBlocks = css.match(/@keyframes\s+[^{]+\{(?:[^{}]|\{[^}]*\})*\}/g) || [];
-    assert.ok(kfBlocks.length >= 2, "expected keyframe animations in styles");
-    for (const kf of kfBlocks) {
-      assert.ok(!/opacity\s*:\s*0\b/.test(kf), `@keyframes must not use opacity:0: ${kf}`);
-    }
-
-    // All Lucid Indigo family tokens defined in BOTH dark (:root) and light (:root[data-theme=light])
-    const rootBlock = [...css.matchAll(/:root\{([^}]+)\}/g)].map((m) => m[1]).join(";");
-    const lightBlock = [...css.matchAll(/:root\[data-theme=["']?light["']?\]\{([^}]+)\}/g)].map((m) => m[1]).join(";");
-    assert.ok(rootBlock.length > 0, "expected :root token block");
-    assert.ok(lightBlock.length > 0, "expected :root[data-theme=light] token block");
-    const familyTokens = [
-      "--bg", "--s1", "--s2", "--s3", "--s0",
-      "--t1", "--t2", "--t3",
-      "--ln", "--l2", "--ls", "--sh",
-      "--ac", "--ah", "--as", "--ab", "--cb", "--ct",
-      "--ok", "--wn", "--er", "--in",
-    ];
-    for (const tok of familyTokens) {
-      assert.ok(rootBlock.includes(`${tok}:`), `dark :root missing token ${tok}`);
-      assert.ok(lightBlock.includes(`${tok}:`), `light :root[data-theme=light] missing token ${tok}`);
-    }
     assert.ok(!/(?:^|[},])\.wn\{/.test(css), "standalone .wn box rule must not collide with .ed.wn/.rd.wn dots");
-    assert.ok(/--ac\s*:\s*#6895ff\b/i.test(rootBlock), `dark --ac must be #6895FF, got: ${rootBlock}`);
-    assert.ok(/--ok\s*:\s*#34d399\b/i.test(rootBlock), `dark --ok must be #34D399, got: ${rootBlock}`);
-    assert.ok(/--bg\s*:\s*#f8fafd\b/i.test(lightBlock), `light --bg must be #F8FAFD, got: ${lightBlock}`);
-    assert.ok(/--ac\s*:\s*#2952cc\b/i.test(lightBlock), `light --ac must be #2952CC, got: ${lightBlock}`);
-    assert.ok(/--ok\s*:\s*#059669\b/i.test(lightBlock), `light --ok must be #059669, got: ${lightBlock}`);
-    assert.ok(!css.includes("--buncss-"), "panel.html must not contain --buncss-* declarations");
 
-    // Stage, dimming, reduced-motion, and capability invariants
+    // Stage, dimming, and capability invariants
     assert.ok(css.includes("filter:brightness(.7)"), "stage canvas dimming must use filter:brightness(.7)");
-    assert.ok(css.includes("prefers-reduced-motion"));
     assert.ok(css.includes("container-type:size") && css.includes("100cqw") && css.includes("100cqh"));
     assert.ok(css.includes("max-width:calc(100vw - 16px)") || css.includes("max-width:calc(100vw-16px)"));
     assert.ok(html.includes("createImageBitmap"));

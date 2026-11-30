@@ -46,7 +46,7 @@ Remote Cast 把 Chrome 标签页实时投屏到侧边栏面板，让你边看边
 curl -fsSL https://raw.githubusercontent.com/eatingDream-antigravity-plugins/remote-cast/main/scripts/install.sh | sh
 ```
 
-<sub>自动校验 SHA-256 并安装到 <code>~/.gemini/config/plugins/chrome-stream-mcp</code>；在 Antigravity 内运行会自动热重载 MCP 服务（外部终端可加 <code>--reload</code>，跳过可加 <code>--no-reload</code>，卸载可加 <code>--uninstall</code>）。</sub>
+<sub>自动安装到 <code>~/.gemini/config/plugins/chrome-stream-mcp</code>；在 Antigravity 内运行会自动热重载 MCP 服务（外部终端可加 <code>--reload</code>，跳过可加 <code>--no-reload</code>，卸载可加 <code>--uninstall</code>）。</sub>
 
 ### 2. 连接 Chrome
 

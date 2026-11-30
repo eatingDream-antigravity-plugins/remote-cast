@@ -114,14 +114,12 @@ jobs:
           tar -C "$stage" -czf "$archive" \
             bin/chrome-stream-mcp panel/dist/panel.html plugin.json mcp_config.json \
             skills/chrome-stream/SKILL.md assets/logo.svg docs/ai-guide.md llms.txt LICENSE README.md
-          sha256sum "$archive" > "${archive}.sha256"
-          cat "${archive}.sha256"
       - name: Upload Linux release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           archive="chrome-stream-mcp-${TAG}-${TARGET}.tar.gz"
-          gh release upload "$TAG" "$archive" "${archive}.sha256" --clobber
+          gh release upload "$TAG" "$archive" --clobber
 
   build-macos:
     name: Build plugin (macOS arm64 + x86_64)
@@ -173,8 +171,6 @@ jobs:
               bin/chrome-stream-mcp panel/dist/panel.html plugin.json mcp_config.json \
               skills/chrome-stream/SKILL.md assets/logo.svg docs/ai-guide.md llms.txt LICENSE README.md
             rm -rf "$stage"
-            shasum -a 256 "$archive" > "${archive}.sha256"
-            cat "${archive}.sha256"
           done
       - name: Upload macOS release assets
         env:
@@ -182,5 +178,5 @@ jobs:
         run: |
           for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
             archive="chrome-stream-mcp-${TAG}-${TARGET}.tar.gz"
-            gh release upload "$TAG" "$archive" "${archive}.sha256" --clobber
+            gh release upload "$TAG" "$archive" --clobber
           done
