@@ -70,6 +70,7 @@ export interface FramePayload {
   recoverable?: boolean;
   staleTarget?: boolean;
   ok?: boolean;
+  cancelled?: boolean;
   unconfirmed?: boolean;
   settings?: Record<string, unknown>;
   settingsGen?: number;

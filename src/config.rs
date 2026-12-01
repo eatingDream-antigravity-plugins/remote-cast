@@ -8,6 +8,7 @@ pub const RELAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct Config {
     pub data_dir: PathBuf,
     pub relay_sock: PathBuf,
+    pub relay_sock_from_env: bool,
     pub relay_pid_file: PathBuf,
     pub port_files: Vec<PathBuf>,
     pub debug_port: u16,
@@ -37,11 +38,13 @@ impl Config {
                     .join("chrome-stream-mcp")
             });
 
-        let relay_sock = env::var_os("CHROME_STREAM_RELAY_SOCK")
+        let explicit_relay_sock = env::var_os("CHROME_STREAM_RELAY_SOCK")
             .map(PathBuf::from)
-            .unwrap_or_else(|| data_dir.join("relay.sock"));
+            .filter(|p| !p.as_os_str().is_empty());
+        let relay_sock_from_env = explicit_relay_sock.is_some();
+        let relay_sock = explicit_relay_sock.unwrap_or_else(|| data_dir.join("relay.sock"));
 
-        let relay_pid_file = data_dir.join("relay.pid");
+        let relay_pid_file = relay_sock.with_file_name("relay.pid");
 
         let explicit_port_file = env::var_os("CHROME_STREAM_PORT_FILE")
             .or_else(|| env::var_os("CHROME_STREAM_CHROME_PORT_FILE"))
@@ -78,6 +81,7 @@ impl Config {
         Self {
             data_dir,
             relay_sock,
+            relay_sock_from_env,
             relay_pid_file,
             port_files,
             debug_port,

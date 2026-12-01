@@ -6,7 +6,9 @@ use crate::cdp::discovery::{
 };
 use crate::cdp::input::InputDispatcher;
 use crate::cdp::launcher;
-use crate::cdp::protocol::{default_ws_factory, CdpTransport, TransportEvent, TransportFactory};
+use crate::cdp::protocol::{
+    CancelSignal, CdpTransport, TransportEvent, TransportFactory, WsTransport,
+};
 use crate::cdp::targets::{self, TabStateStore};
 use crate::config::Config;
 use crate::i18n::{chrome_not_found_error, current_lang};
@@ -208,6 +210,7 @@ enum ConnectionMode {
 struct TransportState {
     transport: Option<Arc<dyn CdpTransport>>,
     connecting: bool,
+    connect_cancel: Option<Arc<CancelSignal>>,
     connection_mode: Option<ConnectionMode>,
     endpoint: Option<String>,
     connected_port: Option<u16>,
@@ -220,6 +223,7 @@ impl TransportState {
         Self {
             transport: None,
             connecting: false,
+            connect_cancel: None,
             connection_mode: None,
             endpoint: None,
             connected_port: None,
@@ -256,7 +260,7 @@ pub struct CdpClient {
     data_dir: Option<PathBuf>,
     settings: Option<Arc<SettingsStore>>,
     ws_url_override: Option<String>,
-    ws_factory: TransportFactory,
+    ws_factory: Option<TransportFactory>,
     connect_lock: Mutex<()>,
     revoke_gen: AtomicU64,
     #[cfg(test)]
@@ -285,19 +289,36 @@ impl CdpClient {
             Some(cfg.data_dir.clone()),
             settings,
             None,
-            default_ws_factory(),
+            None,
             true,
         )
     }
 
     #[allow(dead_code)]
     pub fn new_with_candidates(port_files: Vec<PathBuf>, debug_port: u16) -> Arc<Self> {
-        Self::with_candidates_and_factory(port_files, debug_port, None, default_ws_factory(), true)
+        Self::build(
+            port_files, debug_port, false, None, None, None, None, None, true,
+        )
     }
 
     #[allow(dead_code)]
     pub fn new(port_file: PathBuf, debug_port: u16) -> Arc<Self> {
         Self::new_with_candidates(vec![port_file], debug_port)
+    }
+
+    #[cfg(test)]
+    pub fn with_real_ws(ws_url_override: String) -> Arc<Self> {
+        Self::build(
+            vec![PathBuf::from("/tmp/nonexistent-port-file")],
+            9222,
+            false,
+            None,
+            None,
+            None,
+            Some(ws_url_override),
+            None,
+            false,
+        )
     }
 
     #[cfg(test)]
@@ -333,11 +354,12 @@ impl CdpClient {
             data_dir,
             None,
             None,
-            ws_factory,
+            Some(ws_factory),
             false,
         )
     }
 
+    #[cfg(test)]
     pub fn with_candidates_and_factory(
         port_files: Vec<PathBuf>,
         debug_port: u16,
@@ -353,7 +375,7 @@ impl CdpClient {
             None,
             None,
             ws_url_override,
-            ws_factory,
+            Some(ws_factory),
             spawn_keepalive,
         )
     }
@@ -367,7 +389,7 @@ impl CdpClient {
         data_dir: Option<PathBuf>,
         settings: Option<Arc<SettingsStore>>,
         ws_url_override: Option<String>,
-        ws_factory: TransportFactory,
+        ws_factory: Option<TransportFactory>,
         spawn_keepalive: bool,
     ) -> Arc<Self> {
         let client = Arc::new(Self {
@@ -948,18 +970,22 @@ impl CdpClient {
 
     pub fn disconnect(&self) {
         self.sync_focus_emulation(None);
-        let old_transport = {
+        let (old_transport, cancel_signal) = {
             let mut tr = self.transport_state.lock().unwrap();
             self.revoke_gen.fetch_add(1, Ordering::SeqCst);
             tr.connect_generation += 1;
             tr.connecting = false;
+            let cancel = tr.connect_cancel.take();
             let old = tr.transport.take();
             tr.connection_mode = None;
             tr.endpoint = None;
             tr.connected_port = None;
             self.reset_connection_state(old.is_some());
-            old
+            (old, cancel)
         };
+        if let Some(cancel) = cancel_signal {
+            cancel.cancel();
+        }
         self.notify_frame_waiters();
         if let Some(t) = old_transport {
             t.close();
@@ -1022,6 +1048,7 @@ impl CdpClient {
         #[cfg(test)]
         self.waiting_to_connect.fetch_sub(1, Ordering::SeqCst);
         let cancelled = || CdpError::new("CDP connection cancelled by disconnect");
+        let cancel_signal = Arc::new(CancelSignal::new());
         let discovery_generation = {
             let mut tr = self.transport_state.lock().unwrap();
             if revoked() {
@@ -1035,6 +1062,7 @@ impl CdpClient {
                 return Ok(());
             }
             tr.connecting = true;
+            tr.connect_cancel = Some(Arc::clone(&cancel_signal));
             tr.connect_generation
         };
 
@@ -1042,12 +1070,14 @@ impl CdpClient {
         let (generation, old_transport, url, mode) = {
             let mut tr = self.transport_state.lock().unwrap();
             if tr.connect_generation != discovery_generation || revoked() {
+                tr.connect_cancel = None;
                 return Err(cancelled());
             }
             let (url, mode) = match endpoint {
                 Ok(endpoint) => endpoint,
                 Err(err) => {
                     tr.connecting = false;
+                    tr.connect_cancel = None;
                     return Err(err);
                 }
             };
@@ -1057,6 +1087,7 @@ impl CdpClient {
                 && tr.endpoint.as_deref() == Some(url.as_str())
             {
                 tr.connecting = false;
+                tr.connect_cancel = None;
                 if let Some(port) = tr.active_remote_port() {
                     self.last_remote_port.store(port, Ordering::Relaxed);
                     self.fallback_port_ready.store(port, Ordering::Relaxed);
@@ -1088,9 +1119,20 @@ impl CdpClient {
             }
         });
 
-        let connect_res = (self.ws_factory)(&url, CONNECT_TIMEOUT, on_event).map_err(CdpError::new);
+        let connect_res = match &self.ws_factory {
+            Some(factory) => (factory)(&url, CONNECT_TIMEOUT, on_event),
+            None => WsTransport::connect_with_cancel(
+                &url,
+                CONNECT_TIMEOUT,
+                Some(cancel_signal.as_ref()),
+                on_event,
+            )
+            .map(|ws| ws as Arc<dyn CdpTransport>),
+        }
+        .map_err(CdpError::new);
         let transport = {
             let mut tr = self.transport_state.lock().unwrap();
+            tr.connect_cancel = None;
             if tr.connect_generation != generation || revoked() {
                 drop(tr);
                 if let Ok(late) = connect_res {
@@ -4079,5 +4121,72 @@ pub mod tests {
         assert_eq!(webp_shot["params"]["clip"]["width"], 1440);
         assert_eq!(webp_shot["params"]["clip"]["height"], 900);
         client.dispose();
+    }
+
+    #[test]
+    fn disconnect_cancels_real_ws_handshake_immediately_and_releases_connect_lock() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            // Connection 1: hold HTTP upgrade open simulating Chrome's Allow dialog.
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s1.read(&mut req);
+            accepted_tx.send(()).unwrap();
+            s1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut eof_buf = [0u8; 16];
+            let closed = matches!(s1.read(&mut eof_buf), Ok(0));
+            assert!(closed, "first handshake TCP socket must close on cancel");
+
+            // Connection 2: immediately upgrade so we prove connect_lock was released!
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut req2 = [0u8; 2048];
+            let n = s2.read(&mut req2).unwrap();
+            let req_str = String::from_utf8_lossy(&req2[..n]);
+            let key = req_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let accept = crate::cdp::protocol::expected_ws_accept(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            s2.write_all(resp.as_bytes()).unwrap();
+            let _ = s2.flush();
+            thread::sleep(Duration::from_millis(120));
+        });
+
+        let client =
+            CdpClient::with_real_ws(format!("ws://127.0.0.1:{port}/devtools/browser/live"));
+        let bg = Arc::clone(&client);
+        let started = Instant::now();
+        let attempt = thread::spawn(move || bg.ensure_connected());
+        accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(client.is_connecting());
+
+        client.disconnect();
+        let err = attempt.join().unwrap().unwrap_err();
+        assert!(err.message.contains("cancelled by disconnect"));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "disconnect did not abort real TCP handshake promptly: {:?}",
+            started.elapsed()
+        );
+        assert!(!client.is_connecting());
+
+        // Follow-up connect succeeds immediately (connect_lock is NOT held for 65s).
+        client.ensure_connected().unwrap();
+        assert!(client.is_connected());
+        client.dispose();
+        server.join().unwrap();
     }
 }

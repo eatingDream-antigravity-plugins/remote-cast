@@ -239,8 +239,10 @@ fn apply_cli_overrides(cfg: &mut Config, args: &[String]) {
                 let d = std::path::PathBuf::from(&args[i + 1]);
                 if !d.as_os_str().is_empty() && !args[i + 1].contains("${") {
                     cfg.data_dir = d.clone();
-                    cfg.relay_sock = d.join("relay.sock");
-                    cfg.relay_pid_file = d.join("relay.pid");
+                    if !cfg.relay_sock_from_env {
+                        cfg.relay_sock = d.join("relay.sock");
+                    }
+                    cfg.relay_pid_file = cfg.relay_sock.with_file_name("relay.pid");
                 }
                 i += 2;
             }
@@ -336,5 +338,46 @@ mod tests {
         let rendered = report.to_string();
         assert!(!rendered.contains("/diagnostic-fixture"));
         assert!(!rendered.contains("ws://"));
+    }
+
+    #[test]
+    fn cli_data_dir_preserves_explicit_env_relay_sock() {
+        let mut cfg = Config::load();
+        cfg.relay_sock = std::path::PathBuf::from("/shared/chrome-stream-mcp/relay.sock");
+        cfg.relay_sock_from_env = true;
+        apply_cli_overrides(
+            &mut cfg,
+            &[
+                "--data-dir".into(),
+                "/isolated/agy-deck/modules/chrome".into(),
+            ],
+        );
+        assert_eq!(
+            cfg.data_dir,
+            std::path::PathBuf::from("/isolated/agy-deck/modules/chrome")
+        );
+        assert_eq!(
+            cfg.relay_sock,
+            std::path::PathBuf::from("/shared/chrome-stream-mcp/relay.sock")
+        );
+        assert_eq!(
+            cfg.relay_pid_file,
+            std::path::PathBuf::from("/shared/chrome-stream-mcp/relay.pid")
+        );
+
+        let mut cfg_default = Config::load();
+        cfg_default.relay_sock_from_env = false;
+        apply_cli_overrides(
+            &mut cfg_default,
+            &["--data-dir".into(), "/custom/dir".into()],
+        );
+        assert_eq!(
+            cfg_default.relay_sock,
+            std::path::PathBuf::from("/custom/dir/relay.sock")
+        );
+        assert_eq!(
+            cfg_default.relay_pid_file,
+            std::path::PathBuf::from("/custom/dir/relay.pid")
+        );
     }
 }

@@ -124,6 +124,7 @@ pub const ALL_ERROR_CODES: &[&str] = &[
     "chrome_missing",
     "allow_timeout",
     "allow_denied",
+    "connect_cancelled",
     "conn_lost",
     "timeout",
     "tab_changed",
@@ -133,11 +134,14 @@ pub const ALL_ERROR_CODES: &[&str] = &[
     "unconfirmed",
 ];
 
-/// Maps any raw backend/launcher/WebSocket/relay error string to one of the 13 canonical
+/// Maps any raw backend/launcher/WebSocket/relay error string to one of the 14 canonical
 /// structured `errorCode`s rendered by the panel without leaking env vars, HTTP status codes,
 /// or protocol jargon.
 pub fn classify_error_code(raw: &str) -> &'static str {
     let low = raw.to_ascii_lowercase();
+    if low.contains("cancelled by disconnect") || low.contains("connection cancelled") {
+        return "connect_cancelled";
+    }
     if low.contains("remote debugging is off")
         || low.contains("remote debugging was not detected")
         || low.contains("chrome://inspect/#remote-debugging")
@@ -236,6 +240,8 @@ pub fn error_message(code: &str, lang: Lang) -> &'static str {
             "Chrome declined the connection. Click Allow when it asks."
         }
         ("allow_denied", Lang::ZhCn) => "Chrome 拒绝了连接。弹出授权窗口时请点「允许」。",
+        ("connect_cancelled", Lang::En) => "Connection cancelled.",
+        ("connect_cancelled", Lang::ZhCn) => "已取消连接。",
         ("conn_lost", Lang::En) => "Lost connection to Chrome.",
         ("conn_lost", Lang::ZhCn) => "与 Chrome 的连接已断开。",
         ("timeout", Lang::En) => "Chrome is taking too long. Try again.",
@@ -328,6 +334,10 @@ mod tests {
             (
                 "allow_denied",
                 "Expected HTTP 101 Switching Protocols, got: HTTP/1.1 403",
+            ),
+            (
+                "connect_cancelled",
+                "CDP connection cancelled by disconnect",
             ),
             ("conn_lost", "Chrome CDP connection closed"),
             ("timeout", "CDP timeout on Page.navigate"),

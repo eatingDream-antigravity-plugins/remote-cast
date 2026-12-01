@@ -1,6 +1,6 @@
 use crate::cdp::client::BOOT_SNAPSHOT_MAX_DATA_URL_CHARS;
 use crate::config::{Config, APP_VERSION};
-use crate::local_io::read_bounded_line;
+use crate::local_io::{read_bounded_line, socket_parent};
 #[cfg(test)]
 use crate::mcp::tools::dispatch_tool_with_cache;
 use crate::mcp::tools::{
@@ -915,7 +915,14 @@ impl McpServer {
 
 pub fn run_stdio_server(cfg: &Config) -> Result<(), String> {
     let relay_client = RelayClient::from_config(cfg);
-    let settings = Some(SettingsStore::new(cfg.data_dir.clone()));
+    // Keep settings alongside the active relay socket so standalone and Agy Deck stay in sync
+    // when sharing the same user relay socket.
+    let settings_dir = if cfg.relay_sock_from_env {
+        socket_parent(&cfg.relay_sock).to_path_buf()
+    } else {
+        cfg.data_dir.clone()
+    };
+    let settings = Some(SettingsStore::new(settings_dir));
     let server = McpServer::with_settings(
         relay_client as Arc<dyn RelayBackend>,
         cfg.panel_html.clone(),

@@ -1,14 +1,167 @@
 use crate::cdp::discovery::validate_loopback_ws_url;
 use crate::stream::dedup::{base64_encode, sha1};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+
+pub(crate) struct WakePipe {
+    read_fd: OwnedFd,
+    write_fd: OwnedFd,
+}
+
+impl WakePipe {
+    pub(crate) fn new() -> io::Result<Self> {
+        let mut fds = [-1 as libc::c_int; 2];
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: fds points to two writable c_int slots; pipe2 atomically sets O_CLOEXEC|O_NONBLOCK.
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: pipe2 succeeded and returned two newly allocated file descriptors.
+            let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            return Ok(Self { read_fd, write_fd });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: fds points to two writable c_int slots.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: pipe succeeded and returned two newly allocated file descriptors.
+            let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+                set_nonblocking_cloexec(fd)?;
+            }
+            Ok(Self { read_fd, write_fd })
+        }
+    }
+
+    pub(crate) fn read_fd(&self) -> RawFd {
+        self.read_fd.as_raw_fd()
+    }
+
+    pub(crate) fn wake(&self) {
+        let byte = [1u8; 1];
+        // SAFETY: write_fd is a valid nonblocking pipe descriptor.
+        let _ = unsafe { libc::write(self.write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_nonblocking_cloexec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: fd is a valid open descriptor owned by the caller.
+    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if fd_flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if fl_flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollOutcome {
+    Readable,
+    Woken,
+    Timeout,
+}
+
+fn poll_fd_or_wake(
+    fd: RawFd,
+    wake_rd: RawFd,
+    timeout: Option<Duration>,
+) -> io::Result<PollOutcome> {
+    let deadline = timeout.map(|d| Instant::now() + d);
+    loop {
+        let timeout_ms: libc::c_int = match deadline {
+            None => -1,
+            Some(end) => {
+                let rem = end.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Ok(PollOutcome::Timeout);
+                }
+                rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+            }
+        };
+        let mut pfds = [
+            libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_rd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: pfds is a valid 2-element pollfd array.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Ok(PollOutcome::Timeout);
+        }
+        if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            return Ok(PollOutcome::Woken);
+        }
+        if pfds[0].revents != 0 {
+            return Ok(PollOutcome::Readable);
+        }
+    }
+}
+
+pub struct CancelSignal {
+    cancelled: AtomicBool,
+    wake: Option<WakePipe>,
+}
+
+impl CancelSignal {
+    pub fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            wake: WakePipe::new().ok(),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(wake) = &self.wake {
+            wake.wake();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn wake_fd(&self) -> Option<RawFd> {
+        self.wake.as_ref().map(WakePipe::read_fd)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum TransportEvent {
@@ -28,6 +181,7 @@ pub type TransportFactory = Arc<
     dyn Fn(&str, Duration, EventCallback) -> Result<Arc<dyn CdpTransport>, String> + Send + Sync,
 >;
 
+#[allow(dead_code)]
 pub fn default_ws_factory() -> TransportFactory {
     Arc::new(|url, timeout, on_event| {
         let ws = WsTransport::connect(url, timeout, on_event)?;
@@ -46,6 +200,19 @@ impl WsTransport {
         handshake_timeout: Duration,
         on_event: EventCallback,
     ) -> Result<Arc<Self>, String> {
+        Self::connect_with_cancel(ws_url, handshake_timeout, None, on_event)
+    }
+
+    pub fn connect_with_cancel(
+        ws_url: &str,
+        handshake_timeout: Duration,
+        cancel: Option<&CancelSignal>,
+        on_event: EventCallback,
+    ) -> Result<Arc<Self>, String> {
+        const CANCELLED_ERR: &str = "CDP connection cancelled by disconnect";
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(CANCELLED_ERR.to_string());
+        }
         let (host, port, path) = validate_loopback_ws_url(ws_url)?;
         let addr_str = if host == "::1" {
             format!("[::1]:{port}")
@@ -60,6 +227,10 @@ impl WsTransport {
             TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| {
                 format!("Unable to connect to Chrome DevTools WebSocket ({addr_str}): {e}")
             })?;
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err(CANCELLED_ERR.to_string());
+        }
         let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         // Chrome holds the HTTP upgrade response open while waiting for the user's "Allow" click.
@@ -90,19 +261,24 @@ impl WsTransport {
             .flush()
             .map_err(|e| format!("WebSocket upgrade flush failed: {e}"))?;
 
-        let (headers, residual) = read_http_response_headers(&mut stream).map_err(|e| {
-            if e.contains("timed out") || e.contains("Resource temporarily unavailable") {
-                format!(
-                    "Timed out waiting for Chrome DevTools handshake ({}s). If Chrome displayed an Allow remote debugging dialog, click Allow and retry.",
-                    handshake_timeout.as_secs()
-                )
-            } else {
-                format!("WebSocket handshake failed: {e}")
-            }
-        })?;
+        let (headers, residual) =
+            read_http_response_headers_cancellable(&mut stream, handshake_timeout, cancel)
+                .map_err(|e| {
+                    if e == CANCELLED_ERR {
+                        e
+                    } else if e.contains("timed out")
+                        || e.contains("Resource temporarily unavailable")
+                    {
+                        format!(
+                            "Timed out waiting for Chrome DevTools handshake ({}s). If Chrome displayed an Allow remote debugging dialog, click Allow and retry.",
+                            handshake_timeout.as_secs()
+                        )
+                    } else {
+                        format!("WebSocket handshake failed: {e}")
+                    }
+                })?;
 
         verify_handshake_response(&headers, &sec_key)?;
-
         // Clear read timeout for persistent idle WebSocket keepalive.
         let _ = stream.set_read_timeout(None);
         let reader_stream = stream
@@ -133,13 +309,13 @@ impl WsTransport {
 
 impl CdpTransport for WsTransport {
     fn send_text(&self, text: &str) -> Result<(), String> {
-        if !self.is_open() {
-            return Err("Chrome CDP connection closed".to_string());
-        }
         let mut guard = self
             .writer
             .lock()
             .map_err(|_| "WebSocket writer lock poisoned".to_string())?;
+        if !self.is_open() {
+            return Err("Chrome CDP connection closed".to_string());
+        }
         if let Err(e) = write_client_frame(&mut *guard, 0x1, text.as_bytes()) {
             self.open.store(false, Ordering::SeqCst);
             return Err(format!("Chrome CDP connection closed: {e}"));
@@ -161,10 +337,47 @@ impl CdpTransport for WsTransport {
     }
 }
 
+#[cfg(test)]
 fn read_http_response_headers(stream: &mut TcpStream) -> Result<(String, Vec<u8>), String> {
+    read_http_response_headers_cancellable(stream, Duration::from_secs(5), None)
+}
+
+fn read_http_response_headers_cancellable(
+    stream: &mut TcpStream,
+    timeout: Duration,
+    cancel: Option<&CancelSignal>,
+) -> Result<(String, Vec<u8>), String> {
+    const CANCELLED_ERR: &str = "CDP connection cancelled by disconnect";
+    let deadline = Instant::now() + timeout;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err(CANCELLED_ERR.to_string());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out waiting for HTTP response headers".to_string());
+        }
+        if let Some(wake_rd) = cancel.and_then(CancelSignal::wake_fd) {
+            match poll_fd_or_wake(stream.as_raw_fd(), wake_rd, Some(remaining))
+                .map_err(|e| e.to_string())?
+            {
+                PollOutcome::Woken => {
+                    if cancel.is_some_and(CancelSignal::is_cancelled) {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        return Err(CANCELLED_ERR.to_string());
+                    }
+                    continue;
+                }
+                PollOutcome::Timeout => {
+                    return Err("timed out waiting for HTTP response headers".to_string());
+                }
+                PollOutcome::Readable => {}
+            }
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         let n = stream.read(&mut chunk).map_err(|e| e.to_string())?;
         if n == 0 {
             return Err("EOF during WebSocket handshake".to_string());
@@ -548,6 +761,60 @@ mod tests {
         assert_eq!(got_text.as_deref(), Some(r#"{"ok":true}"#));
         assert!(got_closed);
         assert!(!ws.is_open());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn connect_with_cancel_aborts_blocked_handshake_immediately_and_closes_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (eof_tx, eof_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let (_req, _) = read_http_response_headers(&mut sock).unwrap();
+            accepted_tx.send(()).unwrap();
+            // Hold HTTP 101 open like Chrome waiting on the Allow dialog until client closes.
+            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut buf = [0u8; 64];
+            let res = sock.read(&mut buf);
+            let _ = eof_tx.send(matches!(res, Ok(0)));
+        });
+
+        let cancel = Arc::new(CancelSignal::new());
+        let cancel_bg = Arc::clone(&cancel);
+        let started = Instant::now();
+        let handle = thread::spawn(move || {
+            WsTransport::connect_with_cancel(
+                &format!("ws://127.0.0.1:{port}/devtools/browser/blocked"),
+                Duration::from_secs(65),
+                Some(cancel_bg.as_ref()),
+                Arc::new(|_| {}),
+            )
+        });
+
+        accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        cancel.cancel();
+
+        let err = handle
+            .join()
+            .unwrap()
+            .err()
+            .expect("cancel must return Err");
+        assert!(
+            err.contains("cancelled by disconnect"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancel took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            eof_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "Chrome peer socket must see EOF immediately on cancel"
+        );
         server.join().unwrap();
     }
 }
