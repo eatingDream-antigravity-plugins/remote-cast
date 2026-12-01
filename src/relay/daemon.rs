@@ -1677,4 +1677,320 @@ mod tests {
         assert!(!endpoint.socket.exists());
         server.stop();
     }
+
+    #[test]
+    fn live_relay_handoff_transfers_active_chrome_websocket_without_reauth_and_rolls_back_on_abort()
+    {
+        use crate::cdp::protocol::expected_ws_accept;
+        use crate::relay::ipc::{adopt_session_into_relay, export_session_from_relay};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        fn ws_read_text(stream: &mut TcpStream) -> io::Result<String> {
+            let mut head = [0u8; 2];
+            stream.read_exact(&mut head)?;
+            let masked = (head[1] & 0x80) != 0;
+            let len_code = head[1] & 0x7F;
+            let len = match len_code {
+                0..=125 => len_code as usize,
+                126 => {
+                    let mut b = [0u8; 2];
+                    stream.read_exact(&mut b)?;
+                    u16::from_be_bytes(b) as usize
+                }
+                _ => {
+                    let mut b = [0u8; 8];
+                    stream.read_exact(&mut b)?;
+                    u64::from_be_bytes(b) as usize
+                }
+            };
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                stream.read_exact(&mut m)?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut payload = vec![0u8; len];
+            stream.read_exact(&mut payload)?;
+            if let Some(m) = mask {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= m[i & 3];
+                }
+            }
+            Ok(String::from_utf8(payload).unwrap_or_default())
+        }
+
+        fn ws_write_text(stream: &mut TcpStream, text: &str) -> io::Result<()> {
+            let bytes = text.as_bytes();
+            let mut head = vec![0x81u8];
+            if bytes.len() < 126 {
+                head.push(bytes.len() as u8);
+            } else {
+                head.push(126);
+                head.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            }
+            stream.write_all(&head)?;
+            stream.write_all(bytes)?;
+            stream.flush()
+        }
+
+        let chrome_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let chrome_port = chrome_listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+        let chrome_done = Arc::new(AtomicBool::new(false));
+        let chrome_done_bg = Arc::clone(&chrome_done);
+
+        let chrome_server = thread::spawn(move || {
+            let (mut sock, _) = chrome_listener.accept().unwrap();
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") {
+                sock.read_exact(&mut byte).unwrap();
+                req_buf.push(byte[0]);
+            }
+            let req_str = String::from_utf8_lossy(&req_buf);
+            let key = req_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let accept = expected_ws_accept(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+            sock.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+
+            while !chrome_done_bg.load(Ordering::SeqCst) {
+                match ws_read_text(&mut sock) {
+                    Ok(raw) if !raw.is_empty() => {
+                        let Ok(msg) = serde_json::from_str::<Value>(&raw) else {
+                            continue;
+                        };
+                        let Some(id) = msg["id"].as_u64() else {
+                            continue;
+                        };
+                        let res = match msg["method"].as_str().unwrap_or("") {
+                            "Target.getTargets" => json!({
+                                "targetInfos": [
+                                    { "targetId": "t-handoff", "type": "page", "title": "Preserved Tab", "url": "https://handoff.test" }
+                                ]
+                            }),
+                            "Target.attachToTarget" => json!({ "sessionId": "s-handoff" }),
+                            _ => json!({}),
+                        };
+                        let _ = ws_write_text(
+                            &mut sock,
+                            &json!({ "id": id, "result": res }).to_string(),
+                        );
+                    }
+                    Ok(_) => break,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{chrome_port}/devtools/browser/single-auth");
+        let ep_a = TestEndpoint::new();
+        let cdp_a = CdpClient::with_real_ws(ws_url.clone());
+        let srv_a = ep_a.start(cdp_a, RelayLimits::default());
+        let cli_a = RelayClient::connect_only(ep_a.socket.clone());
+
+        let conn_res = cli_a
+            .call(
+                "connect",
+                json!({ "qualityPreset": "low" }),
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        assert_eq!(conn_res["connected"], true);
+        let pause_res = cli_a
+            .call("pause", json!({}), Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(pause_res["paused"], true);
+        let expected_pause_epoch = pause_res["pauseEpoch"].as_u64().unwrap();
+
+        // 1a. Aborted export before 'R' rolls back into Relay A and keeps live CDP functional.
+        {
+            let mut raw = UnixStream::connect(&ep_a.socket).unwrap();
+            writeln!(
+                raw,
+                "{}",
+                json!({ "id": 0, "method": "export_session", "params": {} })
+            )
+            .unwrap();
+            let mut line = String::new();
+            BufReader::new(&raw).read_line(&mut line).unwrap();
+            let parsed: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(parsed["result"]["ok"], true);
+            drop(raw);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if probe_relay_ping(&ep_a.socket)
+                .ok()
+                .is_some_and(|p| p["connected"] == true)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let st_after_abort1 = cli_a
+            .call("status", json!({}), Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(st_after_abort1["connected"], true);
+        assert_eq!(st_after_abort1["paused"], true);
+        assert_eq!(st_after_abort1["pauseEpoch"], expected_pause_epoch);
+        let tabs_after_abort1 = cli_a
+            .call("tabs", json!({ "action": "list" }), Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(tabs_after_abort1["tabs"][0]["targetId"], "t-handoff");
+
+        // 1b. Aborted export AFTER 'R' (received FD, closed without sending 'A') also rolls back cleanly.
+        {
+            let mut raw = UnixStream::connect(&ep_a.socket).unwrap();
+            raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            writeln!(
+                raw,
+                "{}",
+                json!({ "id": 0, "method": "export_session", "params": {} })
+            )
+            .unwrap();
+            let mut line = String::new();
+            BufReader::new(&raw).read_line(&mut line).unwrap();
+            let parsed: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(parsed["result"]["ok"], true);
+            raw.write_all(b"R").unwrap();
+            raw.flush().unwrap();
+            let dup_fd = crate::relay::ipc::recv_fd(&raw).unwrap();
+            drop(dup_fd);
+            // Disconnect without sending 'A' -> Relay A must roll back!
+            drop(raw);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if probe_relay_ping(&ep_a.socket)
+                .ok()
+                .is_some_and(|p| p["connected"] == true)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let tabs_after_abort2 = cli_a
+            .call("tabs", json!({ "action": "list" }), Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(
+            tabs_after_abort2["tabs"][0]["targetId"], "t-handoff",
+            "post-FD abort without 'A' ack must roll back cleanly into Relay A"
+        );
+
+        // 1c. Negative adopt_session validation on active Relay A and fresh Relay B.
+        {
+            let mut raw = UnixStream::connect(&ep_a.socket).unwrap();
+            writeln!(
+                raw,
+                "{}",
+                json!({ "id": 1, "method": "adopt_session", "params": "not-an-object" })
+            )
+            .unwrap();
+            let mut line = String::new();
+            BufReader::new(&raw).read_line(&mut line).unwrap();
+            let parsed: Value = serde_json::from_str(&line).unwrap();
+            assert!(
+                parsed["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Invalid adopt_session"),
+                "non-object metadata must be rejected: {parsed}"
+            );
+        }
+        {
+            let mut raw = UnixStream::connect(&ep_a.socket).unwrap();
+            writeln!(
+                raw,
+                "{}",
+                json!({ "id": 2, "method": "adopt_session", "params": {} })
+            )
+            .unwrap();
+            let mut line = String::new();
+            BufReader::new(&raw).read_line(&mut line).unwrap();
+            let parsed: Value = serde_json::from_str(&line).unwrap();
+            assert!(
+                parsed["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("active session"),
+                "adopting into an already-connected relay must be rejected: {parsed}"
+            );
+        }
+
+        // 2. Successful export transfers the live Chrome TCP socket to Relay B with 0 reconnects.
+        let (handed_fd, meta) = export_session_from_relay(&ep_a.socket).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (!srv_a.worker.is_finished() || ep_a.socket.exists()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            srv_a.worker.is_finished(),
+            "Relay A must exit after handoff"
+        );
+
+        let ep_b = TestEndpoint::new();
+        let cdp_b = CdpClient::with_real_ws(ws_url);
+        let srv_b = ep_b.start(cdp_b, RelayLimits::default());
+
+        // Malformed residualBase64 must be rejected without crashing Relay B.
+        let mut bad_meta = meta.clone();
+        bad_meta["residualBase64"] = json!("!!!not-valid-base64!!!");
+        let bad_err = adopt_session_into_relay(&ep_b.socket, handed_fd.as_raw_fd(), &bad_meta)
+            .expect_err("malformed residualBase64 must fail adopt_session");
+        assert!(
+            bad_err.to_string().to_ascii_lowercase().contains("base64"),
+            "unexpected error: {bad_err}"
+        );
+
+        adopt_session_into_relay(&ep_b.socket, handed_fd.as_raw_fd(), &meta).unwrap();
+        drop(handed_fd);
+
+        let cli_b = RelayClient::connect_only(ep_b.socket.clone());
+        let st_b = cli_b
+            .call("status", json!({}), Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(st_b["connected"], true);
+        assert_eq!(st_b["paused"], true);
+        assert_eq!(st_b["pauseEpoch"], expected_pause_epoch);
+        assert_eq!(st_b["connectionMode"], "personal");
+
+        // Verify live CDP commands work on Relay B over the EXACT SAME single TCP connection!
+        let tabs_b = cli_b
+            .call("tabs", json!({ "action": "list" }), Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(tabs_b["ok"], true);
+        assert_eq!(tabs_b["tabs"][0]["targetId"], "t-handoff");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "Chrome must NEVER receive a second WebSocket connection (zero re-Allow)"
+        );
+
+        chrome_done.store(true, Ordering::SeqCst);
+        srv_b.stop();
+        srv_a.stop();
+        chrome_server.join().unwrap();
+    }
 }
