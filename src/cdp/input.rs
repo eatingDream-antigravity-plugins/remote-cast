@@ -547,7 +547,7 @@ impl InputDispatcher {
             let ts = client.tabs.lock().unwrap();
             (ts.active_target_id.clone(), ts.paused)
         };
-        let (wake_tid, wake_q, wake_rtt) = {
+        let (wake_tid, wake_q) = {
             let cap = client.capture.lock().unwrap();
             let need_sc = !is_paused_now
                 && !params.include_frame
@@ -556,17 +556,12 @@ impl InputDispatcher {
                         && active_now.is_some()
                         && cap.screencast_target_id != active_now));
             let tid = if need_sc { active_now } else { None };
-            let rtt = if params.rtt_ms > 0.0 {
-                params.rtt_ms
-            } else {
-                cap.observed_rtt_ms
-            };
-            (tid, cap.screencast_quality.clone(), rtt)
+            (tid, cap.screencast_quality.clone())
         };
         if !is_paused_now {
             if let Some(tid) = wake_tid {
                 if !client.tabs.lock().unwrap().has_dialog(&tid) {
-                    let _ = client.ensure_screencast(&tid, &wake_q, wake_rtt);
+                    let _ = client.ensure_screencast(&tid, &wake_q, 0.0);
                 }
             }
         }

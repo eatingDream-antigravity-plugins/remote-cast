@@ -46,6 +46,7 @@ pub struct FramePipeline {
     pub(crate) observed_rtt_ms: f64,
     pub(crate) active_profile: &'static QualityProfile,
     cached_viewports: HashMap<String, (u32, u32, Instant)>,
+    last_scroll_offsets: HashMap<String, (f64, f64)>,
     last_motion_hash: String,
     last_motion_at: Option<Instant>,
     settle_at: Option<Instant>,
@@ -77,6 +78,7 @@ impl FramePipeline {
             observed_rtt_ms: 0.0,
             active_profile: &PROFILE_LOW,
             cached_viewports: HashMap::new(),
+            last_scroll_offsets: HashMap::new(),
             last_motion_hash: String::new(),
             last_motion_at: None,
             settle_at: None,
@@ -98,6 +100,7 @@ impl FramePipeline {
         self.observed_rtt_ms = 0.0;
         self.active_profile = &PROFILE_LOW;
         self.cached_viewports.clear();
+        self.last_scroll_offsets.clear();
         self.last_fallback_shot_at = None;
         self.fallback_active_at = None;
     }
@@ -127,6 +130,7 @@ impl FramePipeline {
 
     pub fn clear_frame_if_target(&mut self, target_id: &str) {
         self.cached_viewports.remove(target_id);
+        self.last_scroll_offsets.remove(target_id);
         if self
             .latest_frame
             .as_ref()
@@ -157,6 +161,20 @@ impl FramePipeline {
             self.cached_viewports
                 .insert(target_id.to_string(), (vw, vh, Instant::now()));
         }
+    }
+
+    pub fn scroll_offset(&self, target_id: &str) -> (f64, f64) {
+        self.last_scroll_offsets
+            .get(target_id)
+            .copied()
+            .unwrap_or((0.0, 0.0))
+    }
+
+    pub fn record_scroll_offset(&mut self, target_id: &str, sx: f64, sy: f64) {
+        let x = if sx.is_finite() && sx >= 0.0 { sx } else { 0.0 };
+        let y = if sy.is_finite() && sy >= 0.0 { sy } else { 0.0 };
+        self.last_scroll_offsets
+            .insert(target_id.to_string(), (x, y));
     }
 
     pub fn select_profile(&mut self, preset: &str, rtt_ms: Option<f64>) -> &'static QualityProfile {
@@ -219,9 +237,11 @@ impl FramePipeline {
             }
             Some(delay) => {
                 if let Some(anchor) = self.last_motion_at {
-                    let min_due = anchor + delay;
-                    if self.settle_at.is_some_and(|due| due < min_due) {
-                        self.settle_at = Some(min_due);
+                    let target_due = anchor + delay;
+                    if self.settle_failures == 0
+                        || self.settle_at.is_some_and(|due| due < target_due)
+                    {
+                        self.settle_at = Some(target_due);
                     }
                 }
             }
@@ -286,7 +306,6 @@ impl FramePipeline {
     /// Keeps the last motion hash across the WebP upgrade, so a duplicate
     /// screencast frame cannot replace a settled still.
     pub fn ingest_motion_frame(&mut self, target_id: &str, data: &str, vw: u32, vh: u32) -> bool {
-        self.cache_viewport(target_id, vw, vh);
         let hash = hash_frame_data(data);
         let same_frame = self.latest_frame.as_ref().is_some_and(|frame| {
             frame.target_id == target_id
@@ -550,6 +569,24 @@ fn extract_layout_viewport(metrics: &Value) -> Option<(u32, u32)> {
     None
 }
 
+fn extract_layout_scroll(metrics: &Value) -> Option<(f64, f64)> {
+    for ptr_pair in [
+        ("/cssVisualViewport/pageX", "/cssVisualViewport/pageY"),
+        ("/visualViewport/pageX", "/visualViewport/pageY"),
+        ("/cssLayoutViewport/pageX", "/cssLayoutViewport/pageY"),
+        ("/layoutViewport/pageX", "/layoutViewport/pageY"),
+    ] {
+        let x = metrics.pointer(ptr_pair.0).and_then(|v| v.as_f64());
+        let y = metrics.pointer(ptr_pair.1).and_then(|v| v.as_f64());
+        if let (Some(xf), Some(yf)) = (x, y) {
+            if xf.is_finite() && yf.is_finite() {
+                return Some((xf.max(0.0), yf.max(0.0)));
+            }
+        }
+    }
+    None
+}
+
 struct CaptureSnapshot<'a> {
     session_id: &'a str,
     target_id: &'a str,
@@ -606,7 +643,7 @@ pub(crate) fn capture_fallback_frame(
     qp: &'static QualityProfile,
     force_vp_refresh: bool,
 ) -> Result<(), CdpError> {
-    let (snapshot, viewport, cached_vp, tab_url, eff_qp) = {
+    let (snapshot, viewport, cached_vp, fallback_scroll, tab_url, eff_qp) = {
         let tabs = client.tabs.lock().unwrap();
         let mut cap = client.capture.lock().unwrap();
         let snapshot = CaptureSnapshot::new(&tabs, &cap, target_id, session_id);
@@ -627,6 +664,7 @@ pub(crate) fn capture_fallback_frame(
                     .map(|f| (f.viewport_width, f.viewport_height))
             })
             .unwrap_or((1280, 800));
+        let fallback_scroll = cap.scroll_offset(target_id);
         let tab_url = tabs
             .cached_tabs
             .iter()
@@ -634,20 +672,40 @@ pub(crate) fn capture_fallback_frame(
             .map(|t| t.url.clone())
             .unwrap_or_default();
         let eff_qp = effective_capture_profile(qp, cap.observed_rtt_ms);
-        (snapshot, viewport, cached_vp, tab_url, eff_qp)
+        (
+            snapshot,
+            viewport,
+            cached_vp,
+            fallback_scroll,
+            tab_url,
+            eff_qp,
+        )
     };
 
-    let shot =
-        request_fallback_screenshot(client, session_id, &eff_qp, viewport, cached_vp, &tab_url);
+    let shot = request_fallback_screenshot(
+        client,
+        session_id,
+        &eff_qp,
+        viewport,
+        cached_vp,
+        fallback_scroll,
+        &tab_url,
+    );
     let changed = {
         let tabs = client.tabs.lock().unwrap();
         let mut cap = client.capture.lock().unwrap();
         if !snapshot.is_current(&tabs, &cap) {
             return Ok(());
         }
-        let (shot, (vw, vh), measured_vp) = shot?;
+        let FallbackShot {
+            shot,
+            viewport: (vw, vh),
+            scroll: (sx, sy),
+            measured_vp,
+        } = shot?;
         if measured_vp {
             cap.cache_viewport(target_id, vw, vh);
+            cap.record_scroll_offset(target_id, sx, sy);
         }
         shot["data"]
             .as_str()
@@ -660,14 +718,31 @@ pub(crate) fn capture_fallback_frame(
     Ok(())
 }
 
+fn clip_coord(v: f64) -> Value {
+    let clamped = if v.is_finite() && v >= 0.0 { v } else { 0.0 };
+    if clamped.fract() == 0.0 && clamped <= u64::MAX as f64 {
+        json!(clamped as u64)
+    } else {
+        json!(clamped)
+    }
+}
+
+struct FallbackShot {
+    shot: Value,
+    viewport: (u32, u32),
+    scroll: (f64, f64),
+    measured_vp: bool,
+}
+
 fn request_fallback_screenshot(
     client: &Arc<CdpClient>,
     session_id: &str,
     qp: &QualityProfile,
     (mut vw, mut vh): (u32, u32),
     cached_vp: Option<(u32, u32)>,
+    (mut sx, mut sy): (f64, f64),
     tab_url: &str,
-) -> Result<(Value, (u32, u32), bool), CdpError> {
+) -> Result<FallbackShot, CdpError> {
     let mut got_vp = false;
     let mut measured_vp = false;
     if let Some((cw, ch)) = cached_vp {
@@ -680,7 +755,7 @@ fn request_fallback_screenshot(
         match client.send_cdp(
             "Runtime.evaluate",
             json!({
-                "expression": "JSON.stringify([window.innerWidth||1280,window.innerHeight||800])",
+                "expression": "JSON.stringify([window.innerWidth||1280,window.innerHeight||800,window.scrollX||0,window.scrollY||0])",
                 "returnByValue": true,
             }),
             Some(session_id),
@@ -692,6 +767,10 @@ fn request_fallback_screenshot(
                         if arr.len() >= 2 && arr[0] > 0.0 && arr[1] > 0.0 {
                             vw = arr[0].round() as u32;
                             vh = arr[1].round() as u32;
+                            if arr.len() >= 4 && arr[2].is_finite() && arr[3].is_finite() {
+                                sx = arr[2].max(0.0);
+                                sy = arr[3].max(0.0);
+                            }
                             got_vp = true;
                             measured_vp = true;
                         }
@@ -715,6 +794,10 @@ fn request_fallback_screenshot(
                 if let Some((mw, mh)) = extract_layout_viewport(&metrics) {
                     vw = mw;
                     vh = mh;
+                    if let Some((mx, my)) = extract_layout_scroll(&metrics) {
+                        sx = mx;
+                        sy = my;
+                    }
                     got_vp = true;
                     measured_vp = true;
                 }
@@ -735,8 +818,8 @@ fn request_fallback_screenshot(
         let scale = scale_w.min(scale_h).min(1.0);
         let scale_rounded = (scale * 1000.0).round() / 1000.0;
         capture_params["clip"] = json!({
-            "x": 0,
-            "y": 0,
+            "x": clip_coord(sx),
+            "y": clip_coord(sy),
             "width": vw,
             "height": vh,
             "scale": scale_rounded,
@@ -769,7 +852,12 @@ fn request_fallback_screenshot(
         }
     };
 
-    Ok((shot, (vw, vh), measured_vp))
+    Ok(FallbackShot {
+        shot,
+        viewport: (vw, vh),
+        scroll: (sx, sy),
+        measured_vp,
+    })
 }
 
 fn capture_crisp_if_due(
@@ -777,7 +865,7 @@ fn capture_crisp_if_due(
     target_id: &str,
     session_id: &str,
 ) -> Result<(), CdpError> {
-    let (snapshot, deadline, viewport, is_wan, max_dims) = {
+    let (snapshot, deadline, viewport, fallback_scroll, is_wan, max_dims) = {
         let tabs = client.tabs.lock().unwrap();
         let mut cap = client.capture.lock().unwrap();
         let snapshot = CaptureSnapshot::new(&tabs, &cap, target_id, session_id);
@@ -792,6 +880,7 @@ fn capture_crisp_if_due(
         };
         cap.settle_in_flight = true;
         let frame = cap.latest_frame.as_ref().unwrap();
+        let fallback_scroll = cap.scroll_offset(target_id);
         let is_wan = cap.observed_rtt_ms >= WAN_CRISP_RTT_THRESHOLD_MS;
         let max_dims = if is_wan {
             let eff = effective_capture_profile(cap.active_profile, cap.observed_rtt_ms);
@@ -803,6 +892,7 @@ fn capture_crisp_if_due(
             snapshot,
             deadline,
             (frame.viewport_width, frame.viewport_height),
+            fallback_scroll,
             is_wan,
             max_dims,
         )
@@ -815,18 +905,31 @@ fn capture_crisp_if_due(
         "fromSurface": true,
     });
     let (vw, vh) = viewport;
-    if vw > 0 && vh > 0 {
+    let (scroll_x, scroll_y) = if vw > 0 && vh > 0 {
+        let layout_scroll = client
+            .send_cdp(
+                "Page.getLayoutMetrics",
+                json!({}),
+                Some(session_id),
+                Duration::from_millis(800),
+            )
+            .ok()
+            .and_then(|metrics| extract_layout_scroll(&metrics));
+        let (sx, sy) = layout_scroll.unwrap_or(fallback_scroll);
         let scale_w = max_dims.0 as f64 / vw as f64;
         let scale_h = max_dims.1 as f64 / vh as f64;
         let scale = ((scale_w.min(scale_h).min(1.0)) * 1000.0).round() / 1000.0;
         crisp_params["clip"] = json!({
-            "x": 0,
-            "y": 0,
+            "x": clip_coord(sx),
+            "y": clip_coord(sy),
             "width": vw,
             "height": vh,
             "scale": scale,
         });
-    }
+        (sx, sy)
+    } else {
+        fallback_scroll
+    };
 
     let shot = match client.send_cdp(
         "Page.captureScreenshot",
@@ -861,6 +964,7 @@ fn capture_crisp_if_due(
                 shot => {
                     let data = shot.as_ref().ok().and_then(|value| value["data"].as_str());
                     if let Some(data) = data.filter(|data| !data.is_empty()) {
+                        cap.record_scroll_offset(target_id, scroll_x, scroll_y);
                         cap.ingest_crisp_frame(target_id, data, viewport);
                     } else {
                         cap.settle_failures += 1;
@@ -1284,13 +1388,9 @@ pub(crate) fn piggyback_post_input_frame(
 
     if let Some(tid) = active_tid.as_deref() {
         if resp["dialog"].is_null() {
-            if let Ok((sid, qp)) = ensure_screencast(
-                client,
-                tid,
-                &params.quality_preset,
-                (params.rtt_ms > 0.0 || params.quality_preset == "auto").then_some(params.rtt_ms),
-                false,
-            ) {
+            if let Ok((sid, qp)) =
+                ensure_screencast(client, tid, &params.quality_preset, None, false)
+            {
                 profile = qp;
                 let (sc_running, fb_due) = {
                     let cap = client.capture.lock().unwrap();
@@ -1314,12 +1414,13 @@ pub(crate) fn piggyback_post_input_frame(
     }
 
     let connection_mode = client.connection_mode();
-    let (active, dialog, popped, frame, crisp, cur_idle_paused, captured_at, profile_name) = {
+    let (active, epoch, dialog, popped, frame, crisp, cur_idle_paused, captured_at, profile_name) = {
         let mut ts = client.tabs.lock().unwrap();
         let active = ts
             .active_target_id
             .clone()
             .filter(|_| connection_mode.is_some());
+        let epoch = ts.tab_epoch;
         let dialog = ts.active_dialog_value();
         let popped = active
             .as_deref()
@@ -1334,6 +1435,7 @@ pub(crate) fn piggyback_post_input_frame(
         let crisp = frame.is_some() && cap.latest_frame_is_crisp();
         (
             active,
+            epoch,
             dialog,
             popped,
             frame,
@@ -1364,6 +1466,7 @@ pub(crate) fn piggyback_post_input_frame(
     resp["connectionMode"] = json!(connection_mode);
     resp["remotePort"] = json!(client.connected_remote_port());
     resp["activeTargetId"] = json!(active);
+    resp["epoch"] = json!(epoch);
     resp["dialog"] = dialog;
     resp["crisp"] = json!(crisp);
     resp["format"] = json!(frame.as_ref().map(|f| f.format.as_str()));
