@@ -360,7 +360,7 @@ fn read_http_response_headers_cancellable(
         if remaining.is_zero() {
             return Err("timed out waiting for HTTP response headers".to_string());
         }
-        if let Some(wake_rd) = cancel.and_then(CancelSignal::wake_fd) {
+        let has_wake = if let Some(wake_rd) = cancel.and_then(CancelSignal::wake_fd) {
             match poll_fd_or_wake(stream.as_raw_fd(), wake_rd, Some(remaining))
                 .map_err(|e| e.to_string())?
             {
@@ -374,11 +374,31 @@ fn read_http_response_headers_cancellable(
                 PollOutcome::Timeout => {
                     return Err("timed out waiting for HTTP response headers".to_string());
                 }
-                PollOutcome::Readable => {}
+                PollOutcome::Readable => true,
             }
-        }
-        let _ = stream.set_read_timeout(Some(remaining));
-        let n = stream.read(&mut chunk).map_err(|e| e.to_string())?;
+        } else {
+            false
+        };
+        let read_wait = if cancel.is_some() && !has_wake {
+            remaining.min(Duration::from_millis(100))
+        } else {
+            remaining
+        };
+        let _ = stream.set_read_timeout(Some(read_wait));
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e)
+                if cancel.is_some()
+                    && !has_wake
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         if n == 0 {
             return Err("EOF during WebSocket handshake".to_string());
         }

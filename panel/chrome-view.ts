@@ -217,6 +217,11 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
       call: (n: ChromeLogicalTool, a: Record<string, unknown>): Promise<FramePayload | undefined> =>
         destroyed ? Promise.resolve(undefined) : new Promise((s, j) => { const q: J = { n, a, s, j }; isBg(n) ? (bg?.s(undefined), (bg = q)) : hi.push(q); void pump(); }),
       clear: (): void => { bg?.s(undefined); bg = null; while (hi[K_L]) hi.shift()!.s(undefined); },
+      cancelQueuedConn: (): void => {
+        for (let i = hi[K_L] - 1; i >= 0; i--) {
+          if (hi[i].n === "connect" || hi[i].n === "launch") hi.splice(i, 1)[0].s(undefined);
+        }
+      },
     };
   })();
 
@@ -861,12 +866,26 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
     if (destroyed || isCnCancel || !(isCn === K_PR || isCn === "launch") || !canCall()) return;
     const gen = ++connGen;
     isCnCancel = 1; setErr(); uOff();
+    rpcSc.cancelQueuedConn();
+    let d: FramePayload | undefined;
+    let failed: unknown = null;
     try {
       // Bypass rpcSc serial queue so cancel aborts an in-flight connect/launch immediately.
-      await host.callTool("disconnect", { mode: "revoke" });
-    } catch { /* best-effort cancel; local UI still recovers cleanly */ }
+      const res = await host.callTool("disconnect", { mode: "revoke" });
+      if (res && !res.superseded) d = res.structuredContent;
+      if (!res || res.ok === false || res.isError || d?.ok === false || d?.unconfirmed) {
+        failed = d?.[K_ERR] || res?.text || true;
+      }
+    } catch (e) { failed = e; }
     if (destroyed || gen !== connGen) return;
-    isCn = 0; isCnCancel = 0; setErr(); uOff(); schedOffP(); toast(T.tca);
+    isCn = 0; isCnCancel = 0;
+    if (failed) {
+      const code = d ? eCode(d, "ed") : failed === true ? "ed" : mapBridgeErrorKey(eRaw(failed));
+      goOff(code, failed === true ? d?.[K_ERR] : failed, d?.[K_PF]);
+      return;
+    }
+    goOff(null, null, d?.[K_PF]);
+    toast(T.tca);
   };
   const conn = async (mode = K_PR, f = 0): Promise<void> => {
     if (destroyed || isCn || !canCall()) return;
