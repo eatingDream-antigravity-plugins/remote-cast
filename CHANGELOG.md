@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The project uses [Semantic Versioning](https://semver.org/) and updates this file automatically via [Release Please](https://github.com/googleapis/release-please) from Conventional Commits.
 
+## [0.8.2](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.8.1...v0.8.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **stream:** eliminate Remote Control WAN latency spikes and piggyback input frames ([#71](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/71)) ([2434762](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/2434762d70fa4dfc1e32a04715d3d2c1195b6fbe))
+
 ## [0.8.1](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.8.0...v0.8.1) (2026-11-30)
 
 
