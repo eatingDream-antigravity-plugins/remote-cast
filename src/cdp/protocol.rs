@@ -4,12 +4,13 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const HANDOFF_QUIESCE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 pub(crate) struct WakePipe {
     read_fd: OwnedFd,
@@ -54,6 +55,18 @@ impl WakePipe {
         let byte = [1u8; 1];
         // SAFETY: write_fd is a valid nonblocking pipe descriptor.
         let _ = unsafe { libc::write(self.write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
+    }
+
+    pub(crate) fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: read_fd is a valid nonblocking pipe descriptor.
+            let n =
+                unsafe { libc::read(self.read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
     }
 }
 
@@ -175,6 +188,9 @@ pub trait CdpTransport: Send + Sync {
     fn send_text(&self, text: &str) -> Result<(), String>;
     fn is_open(&self) -> bool;
     fn close(&self);
+    fn take_handoff(&self) -> Option<(TcpStream, Vec<u8>)> {
+        None
+    }
 }
 
 pub type TransportFactory = Arc<
@@ -189,9 +205,20 @@ pub fn default_ws_factory() -> TransportFactory {
     })
 }
 
+enum HandoffState {
+    Running,
+    Requested,
+    Taken(TcpStream, Vec<u8>),
+    Closed,
+}
+
+type HandoffSlot = Arc<(Mutex<HandoffState>, Condvar)>;
+
 pub struct WsTransport {
     writer: Arc<Mutex<TcpStream>>,
     open: Arc<AtomicBool>,
+    wake: Option<Arc<WakePipe>>,
+    handoff: HandoffSlot,
 }
 
 impl WsTransport {
@@ -279,6 +306,16 @@ impl WsTransport {
                 })?;
 
         verify_handshake_response(&headers, &sec_key)?;
+        Self::from_adopted(stream, residual, on_event)
+    }
+
+    pub fn from_adopted(
+        stream: TcpStream,
+        residual: Vec<u8>,
+        on_event: EventCallback,
+    ) -> Result<Arc<Self>, String> {
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         // Clear read timeout for persistent idle WebSocket keepalive.
         let _ = stream.set_read_timeout(None);
         let reader_stream = stream
@@ -287,9 +324,13 @@ impl WsTransport {
 
         let writer = Arc::new(Mutex::new(stream));
         let open = Arc::new(AtomicBool::new(true));
+        let wake = WakePipe::new().ok().map(Arc::new);
+        let handoff: HandoffSlot = Arc::new((Mutex::new(HandoffState::Running), Condvar::new()));
 
         let reader_writer = Arc::clone(&writer);
         let reader_open = Arc::clone(&open);
+        let reader_wake = wake.clone();
+        let reader_handoff = Arc::clone(&handoff);
         thread::Builder::new()
             .name("chrome-stream-ws".to_string())
             .spawn(move || {
@@ -298,12 +339,19 @@ impl WsTransport {
                     residual,
                     reader_writer,
                     reader_open,
+                    reader_wake,
+                    reader_handoff,
                     on_event,
                 );
             })
             .map_err(|e| format!("Failed spawning WebSocket reader thread: {e}"))?;
 
-        Ok(Arc::new(Self { writer, open }))
+        Ok(Arc::new(Self {
+            writer,
+            open,
+            wake,
+            handoff,
+        }))
     }
 }
 
@@ -334,6 +382,51 @@ impl CdpTransport for WsTransport {
             let _ = write_client_frame(&mut *writer, 0x8, &[]);
         }
         let _ = writer.shutdown(Shutdown::Both);
+        if let Some(wake) = &self.wake {
+            wake.wake();
+        }
+    }
+
+    fn take_handoff(&self) -> Option<(TcpStream, Vec<u8>)> {
+        let wake = self.wake.as_ref()?;
+        if !self.is_open() {
+            return None;
+        }
+        let (lock, cv) = &*self.handoff;
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(*st, HandoffState::Running) {
+                return None;
+            }
+            *st = HandoffState::Requested;
+        }
+        wake.wake();
+
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, _) = cv
+            .wait_timeout_while(guard, HANDOFF_QUIESCE_TIMEOUT, |st| {
+                matches!(*st, HandoffState::Requested)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *guard, HandoffState::Running) {
+            HandoffState::Taken(stream, residual) => {
+                *guard = HandoffState::Closed;
+                drop(guard);
+                // Serialize with any in-flight send_text and prevent future writes on this transport.
+                let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+                self.open.store(false, Ordering::SeqCst);
+                Some((stream, residual))
+            }
+            HandoffState::Closed => {
+                *guard = HandoffState::Closed;
+                None
+            }
+            HandoffState::Requested | HandoffState::Running => {
+                // Timed out before reader loop entered Taken under this same mutex: cleanly resume.
+                wake.drain();
+                None
+            }
+        }
     }
 }
 
@@ -494,6 +587,19 @@ impl<R: Read> PrefixedReader<R> {
         }
     }
 
+    fn buffered_len(&self) -> usize {
+        self.prefix.len().saturating_sub(self.pos)
+    }
+
+    fn into_parts(self) -> (R, Vec<u8>) {
+        let residual = if self.pos < self.prefix.len() {
+            self.prefix[self.pos..].to_vec()
+        } else {
+            Vec::new()
+        };
+        (self.inner, residual)
+    }
+
     fn read_exact_bytes(&mut self, mut dst: &mut [u8]) -> std::io::Result<()> {
         while !dst.is_empty() {
             if self.pos < self.prefix.len() {
@@ -584,18 +690,63 @@ fn read_frame<R: Read>(reader: &mut PrefixedReader<R>) -> std::io::Result<WsFram
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_reader_loop(
     stream: TcpStream,
     residual: Vec<u8>,
     writer: Arc<Mutex<TcpStream>>,
     open: Arc<AtomicBool>,
+    wake: Option<Arc<WakePipe>>,
+    handoff: HandoffSlot,
     on_event: EventCallback,
 ) {
-    let mut reader = PrefixedReader::new(residual, stream);
+    let reader = PrefixedReader::new(residual, stream);
     let mut frag_buf: Vec<u8> = Vec::new();
     let mut frag_opcode: Option<u8> = None;
 
-    while let Ok(frame) = read_frame(&mut reader) {
+    let try_complete_handoff = |reader: &mut Option<PrefixedReader<TcpStream>>| -> bool {
+        let (lock, cv) = &*handoff;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*st, HandoffState::Requested) {
+            if let Some(r) = reader.take() {
+                let (tcp, rem) = r.into_parts();
+                *st = HandoffState::Taken(tcp, rem);
+                cv.notify_all();
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut reader_opt = Some(reader);
+    loop {
+        if frag_opcode.is_none() && try_complete_handoff(&mut reader_opt) {
+            return;
+        }
+        let r = reader_opt.as_mut().expect("reader present while running");
+        if r.buffered_len() == 0 {
+            if let Some(pipe) = &wake {
+                match poll_fd_or_wake(r.inner.as_raw_fd(), pipe.read_fd(), None) {
+                    Ok(PollOutcome::Woken) => {
+                        pipe.drain();
+                        if frag_opcode.is_none() && try_complete_handoff(&mut reader_opt) {
+                            return;
+                        }
+                        if !open.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok(PollOutcome::Readable) => {}
+                    Ok(PollOutcome::Timeout) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        let r = reader_opt.as_mut().expect("reader present while running");
+        let Ok(frame) = read_frame(r) else {
+            break;
+        };
         match frame.opcode {
             0x8 => {
                 // Close frame
@@ -646,6 +797,14 @@ fn run_reader_loop(
         }
     }
 
+    {
+        let (lock, cv) = &*handoff;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*slot, HandoffState::Taken(..)) {
+            *slot = HandoffState::Closed;
+        }
+        cv.notify_all();
+    }
     open.store(false, Ordering::SeqCst);
     on_event(TransportEvent::Closed);
 }
@@ -668,6 +827,8 @@ mod tests {
         let transport = WsTransport {
             writer: Arc::new(Mutex::new(stream)),
             open: Arc::new(AtomicBool::new(true)),
+            wake: None,
+            handoff: Arc::new((Mutex::new(HandoffState::Running), Condvar::new())),
         };
         // Preserve the read side while causing a real write failure.
         transport
@@ -835,6 +996,134 @@ mod tests {
             eof_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
             "Chrome peer socket must see EOF immediately on cancel"
         );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn take_handoff_and_from_adopted_preserve_live_websocket_without_close_event() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            // Accept ONLY ONE TCP connection — proves zero reconnect / zero Chrome re-Allow.
+            let (mut sock, _) = listener.accept().unwrap();
+            let (req, _) = read_http_response_headers(&mut sock).unwrap();
+            let key = req
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let accept = expected_ws_accept(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+
+            let mut pr = PrefixedReader::new(Vec::new(), sock.try_clone().unwrap());
+            let f1 = read_frame(&mut pr).unwrap();
+            assert_eq!(String::from_utf8(f1.payload).unwrap(), r#"{"id":1}"#);
+            write_server_frame(
+                &mut sock,
+                true,
+                0x1,
+                r#"{"id":1,"result":{"v":1}}"#.as_bytes(),
+            );
+
+            // After client handoff, frame 2 arrives on the EXACT SAME TCP connection.
+            let f2 = read_frame(&mut pr).unwrap();
+            assert_eq!(String::from_utf8(f2.payload).unwrap(), r#"{"id":2}"#);
+            write_server_frame(
+                &mut sock,
+                true,
+                0x1,
+                r#"{"id":2,"result":{"v":2}}"#.as_bytes(),
+            );
+            write_server_frame(&mut sock, true, 0x8, &[]);
+        });
+
+        let (tx1, rx1) = mpsc::channel();
+        let ws1 = WsTransport::connect(
+            &format!("ws://127.0.0.1:{port}/devtools/browser/handoff"),
+            Duration::from_secs(5),
+            Arc::new(move |ev| {
+                let _ = tx1.send(ev);
+            }),
+        )
+        .unwrap();
+        ws1.send_text(r#"{"id":1}"#).unwrap();
+        match rx1.recv_timeout(Duration::from_secs(2)).unwrap() {
+            TransportEvent::Text(t) => assert_eq!(t, r#"{"id":1,"result":{"v":1}}"#),
+            other => panic!("expected frame 1, got {other:?}"),
+        }
+
+        let (handed_tcp, residual) = ws1.take_handoff().expect("handoff must succeed");
+        drop(ws1);
+        assert!(
+            rx1.try_recv().is_err(),
+            "handoff must NOT emit TransportEvent::Closed"
+        );
+
+        let (tx2, rx2) = mpsc::channel();
+        let ws2 = WsTransport::from_adopted(
+            handed_tcp,
+            residual,
+            Arc::new(move |ev| {
+                let _ = tx2.send(ev);
+            }),
+        )
+        .unwrap();
+        ws2.send_text(r#"{"id":2}"#).unwrap();
+        match rx2.recv_timeout(Duration::from_secs(2)).unwrap() {
+            TransportEvent::Text(t) => assert_eq!(t, r#"{"id":2,"result":{"v":2}}"#),
+            other => panic!("expected frame 2, got {other:?}"),
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn from_adopted_delivers_non_empty_residual_frame_before_subsequent_socket_frames() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut pr = PrefixedReader::new(Vec::new(), sock.try_clone().unwrap());
+            let f = read_frame(&mut pr).unwrap();
+            assert_eq!(String::from_utf8(f.payload).unwrap(), r#"{"id":2}"#);
+            write_server_frame(&mut sock, true, 0x1, br#"{"from":"socket"}"#);
+            write_server_frame(&mut sock, true, 0x8, &[]);
+        });
+
+        let client = TcpStream::connect(addr).unwrap();
+        // Pre-build a server WebSocket text frame representing bytes already read before handoff.
+        let residual_payload = br#"{"from":"residual"}"#;
+        let mut residual = vec![0x81u8, residual_payload.len() as u8];
+        residual.extend_from_slice(residual_payload);
+
+        let (tx, rx) = mpsc::channel();
+        let ws = WsTransport::from_adopted(
+            client,
+            residual,
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        )
+        .unwrap();
+
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            TransportEvent::Text(t) => assert_eq!(t, r#"{"from":"residual"}"#),
+            other => panic!("expected residual frame first, got {other:?}"),
+        }
+        ws.send_text(r#"{"id":2}"#).unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            TransportEvent::Text(t) => assert_eq!(t, r#"{"from":"socket"}"#),
+            other => panic!("expected live socket frame second, got {other:?}"),
+        }
         server.join().unwrap();
     }
 }

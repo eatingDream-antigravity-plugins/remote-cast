@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 #[cfg(not(test))]
@@ -29,6 +29,180 @@ pub trait RelayBackend: Send + Sync {
 
 const MAX_PROBE_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const FD_SENTINEL: u8 = b'F';
+
+#[repr(C)]
+struct CmsgBuf {
+    _align: [usize; 0],
+    buf: [u8; 64],
+}
+
+pub(crate) fn send_fd(stream: &UnixStream, fd: RawFd) -> io::Result<()> {
+    let mut byte = [FD_SENTINEL];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    let mut cmsg_storage = CmsgBuf {
+        _align: [],
+        buf: [0u8; 64],
+    };
+    // SAFETY: CMSG_SPACE/CMSG_LEN compute standard POSIX ancillary sizes for one RawFd.
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as _) } as usize;
+    let cmsg_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<RawFd>() as _) };
+    if space > cmsg_storage.buf.len() {
+        return Err(io::Error::other("SCM_RIGHTS control buffer too small"));
+    }
+    // SAFETY: msghdr is valid when zero-initialized and populated with live stack buffers.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_storage.buf.as_mut_ptr().cast();
+    msg.msg_controllen = space as _;
+
+    // SAFETY: msg_control points to aligned writable storage of size `space`.
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return Err(io::Error::other("Missing SCM_RIGHTS control header"));
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = cmsg_len as _;
+        std::ptr::copy_nonoverlapping(
+            &fd as *const RawFd as *const u8,
+            libc::CMSG_DATA(cmsg),
+            std::mem::size_of::<RawFd>(),
+        );
+        msg.msg_controllen = cmsg_len as _;
+    }
+
+    loop {
+        // SAFETY: stream fd and msg pointers remain valid for the duration of sendmsg.
+        let rc = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 1 {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "Short sendmsg during FD handoff",
+        ));
+    }
+}
+
+pub(crate) fn recv_fd(stream: &UnixStream) -> io::Result<OwnedFd> {
+    let mut byte = [0u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    let mut cmsg_storage = CmsgBuf {
+        _align: [],
+        buf: [0u8; 64],
+    };
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = 0;
+
+    let mut msg: libc::msghdr;
+    loop {
+        cmsg_storage.buf.fill(0);
+        // SAFETY: zeroed msghdr populated with valid stack buffers.
+        msg = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_storage.buf.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg_storage.buf.len() as _;
+
+        // SAFETY: stream fd and msg buffers are valid for recvmsg.
+        let rc = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, flags) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF waiting for handed-off FD",
+            ));
+        }
+        break;
+    }
+
+    let mut received: Option<OwnedFd> = None;
+    let truncated = (msg.msg_flags & libc::MSG_CTRUNC) != 0;
+    let ctrl_start = cmsg_storage.buf.as_ptr() as usize;
+    let ctrl_len = (msg.msg_controllen as usize).min(cmsg_storage.buf.len());
+    let ctrl_end = ctrl_start.saturating_add(ctrl_len);
+    // SAFETY: walk kernel-populated cmsg headers strictly clamped within `ctrl_end`.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            let cmsg_addr = cmsg as usize;
+            if cmsg_addr < ctrl_start || cmsg_addr >= ctrl_end {
+                break;
+            }
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let data_ptr = libc::CMSG_DATA(cmsg);
+                let data_addr = data_ptr as usize;
+                let cmsg_end = cmsg_addr
+                    .saturating_add((*cmsg).cmsg_len as usize)
+                    .min(ctrl_end);
+                let data_len = cmsg_end.saturating_sub(data_addr);
+                let count = data_len / std::mem::size_of::<RawFd>();
+                for i in 0..count {
+                    let mut raw_fd: RawFd = -1;
+                    std::ptr::copy_nonoverlapping(
+                        data_ptr.add(i * std::mem::size_of::<RawFd>()),
+                        &mut raw_fd as *mut RawFd as *mut u8,
+                        std::mem::size_of::<RawFd>(),
+                    );
+                    if raw_fd >= 0 {
+                        let fd_flags = libc::fcntl(raw_fd, libc::F_GETFD);
+                        if fd_flags >= 0 {
+                            let _ = libc::fcntl(raw_fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                        }
+                        let owned = OwnedFd::from_raw_fd(raw_fd);
+                        if received.is_none() {
+                            received = Some(owned);
+                        }
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+
+    if truncated {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated control message during FD handoff",
+        ));
+    }
+    if byte[0] != FD_SENTINEL {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected sentinel byte during FD handoff",
+        ));
+    }
+    received.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Missing SCM_RIGHTS descriptor in FD handoff",
+        )
+    })
+}
 
 pub fn verify_same_user(stream: &UnixStream) -> io::Result<()> {
     verify_peer_uid(stream, effective_uid())
@@ -130,7 +304,11 @@ pub(crate) fn should_recycle_relay(ping: &Value, expected_version: &str) -> bool
         .get("connected")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if connected {
+    let connecting = ping
+        .get("connecting")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if connected || connecting {
         return false;
     }
     let version = ping.get("version").and_then(Value::as_str).unwrap_or("");
@@ -553,9 +731,17 @@ impl RelayClient {
                         true
                     };
                     if keep_existing {
-                        let stream = connect_socket(&self.sock_path)
-                            .map_err(|err| format!("Unable to connect to relay socket: {err}"))?;
-                        return self.attach_stream(stream);
+                        match connect_socket(&self.sock_path) {
+                            Ok(stream) => return self.attach_stream(stream),
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                                ) => {}
+                            Err(err) => {
+                                return Err(format!("Unable to connect to relay socket: {err}"))
+                            }
+                        }
                     }
                 }
                 Err(err)
@@ -929,5 +1115,42 @@ mod tests {
 
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_fd_and_recv_fd_transfer_live_tcp_socket_with_cloexec() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer_srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(b"ping").unwrap();
+            let mut resp = [0u8; 4];
+            s.read_exact(&mut resp).unwrap();
+            assert_eq!(&resp, b"pong");
+        });
+
+        let client_tcp = TcpStream::connect(addr).unwrap();
+        let (u1, u2) = UnixStream::pair().unwrap();
+        send_fd(&u1, client_tcp.as_raw_fd()).unwrap();
+        drop(client_tcp);
+
+        let received = recv_fd(&u2).unwrap();
+        // SAFETY: inspecting FD_CLOEXEC on a valid received OwnedFd.
+        let fd_flags = unsafe { libc::fcntl(received.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(
+            fd_flags & libc::FD_CLOEXEC,
+            0,
+            "received fd must have FD_CLOEXEC"
+        );
+
+        let mut adopted = TcpStream::from(received);
+        let mut msg = [0u8; 4];
+        adopted.read_exact(&mut msg).unwrap();
+        assert_eq!(&msg, b"ping");
+        adopted.write_all(b"pong").unwrap();
+        peer_srv.join().unwrap();
     }
 }

@@ -3,14 +3,14 @@ use crate::config::{Config, RELAY_VERSION};
 use crate::local_io::{
     create_private_directory, effective_uid, owned_directory, read_bounded_line, socket_parent,
 };
-use crate::relay::ipc::{probe_relay_ping, verify_same_user};
+use crate::relay::ipc::{probe_relay_ping, recv_fd, send_fd, verify_same_user};
 use crate::stream::dedup::hash_tabs;
 use serde_json::{json, Value};
 use std::fs::{self, File, Metadata, OpenOptions};
 #[cfg(test)]
 use std::io::BufRead;
-use std::io::{self, BufReader, Write};
-use std::net::Shutdown;
+use std::io::{self, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -440,6 +440,77 @@ fn handle_client_conn(
         let params = req.remove("params").unwrap_or(Value::Null);
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         *last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        if method == "export_session" {
+            match cdp.export_session() {
+                Ok(exported) => {
+                    writer.write_response(json!({
+                        "id": id,
+                        "result": { "ok": true, "meta": exported.meta }
+                    }));
+                    let _ = reader
+                        .get_ref()
+                        .set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut ready_byte = [0u8; 1];
+                    let sent_ok = reader.read_exact(&mut ready_byte).is_ok()
+                        && ready_byte[0] == b'R'
+                        && writer
+                            .stream
+                            .lock()
+                            .ok()
+                            .is_some_and(|s| send_fd(&s, exported.stream.as_raw_fd()).is_ok());
+                    let mut ack_byte = [0u8; 1];
+                    let acked =
+                        sent_ok && reader.read_exact(&mut ack_byte).is_ok() && ack_byte[0] == b'A';
+                    if acked {
+                        drop(exported.stream);
+                        stop_flag.store(true, Ordering::SeqCst);
+                        if let Some(thread) = &accept_thread {
+                            thread.unpark();
+                        }
+                    } else {
+                        // Roll back into this relay so Chrome authorization is never dropped.
+                        let _ = cdp.adopt_session(exported.stream, exported.meta);
+                    }
+                    break;
+                }
+                Err(err) => {
+                    writer.write_response(json!({ "id": id, "error": err }));
+                    continue;
+                }
+            }
+        }
+        if method == "adopt_session" {
+            if !params.is_object() {
+                writer
+                    .write_response(json!({ "id": id, "error": "Invalid adopt_session metadata" }));
+                break;
+            }
+            if cdp.is_connected() || cdp.is_connecting() {
+                writer.write_response(
+                    json!({ "id": id, "error": "Relay already has an active session" }),
+                );
+                break;
+            }
+            if !reader.buffer().is_empty() {
+                writer.write_response(
+                    json!({ "id": id, "error": "Unexpected buffered bytes before FD handoff" }),
+                );
+                break;
+            }
+            writer.write_response(json!({ "id": id, "result": { "ready": true } }));
+            let _ = reader
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(2)));
+            let outcome = recv_fd(reader.get_ref())
+                .map_err(|e| format!("Failed receiving handed-off FD: {e}"))
+                .and_then(|owned_fd| cdp.adopt_session(TcpStream::from(owned_fd), params));
+            match outcome {
+                Ok(()) => writer
+                    .write_response(json!({ "id": id, "result": { "ok": true, "adopted": true } })),
+                Err(err) => writer.write_response(json!({ "id": id, "error": err })),
+            }
+            break;
+        }
         // The client reader has reserved execution capacity for connection controls.
         let is_input_control = |action| matches!(action, "disconnect" | "pause" | "resume");
         let is_control = |action| action == "shutdown" || is_input_control(action);
@@ -519,6 +590,8 @@ fn dispatch_rpc(
             "pid": pid,
             "version": RELAY_VERSION,
             "connected": cdp.is_connected(),
+            "connecting": cdp.is_connecting(),
+            "handoff": true,
         })),
         "status" => Ok(cdp.status_snapshot(pid, RELAY_VERSION)),
         "boot_snapshot" => {
