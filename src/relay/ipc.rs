@@ -390,17 +390,27 @@ impl RelayClient {
 
     #[cfg(not(test))]
     fn spawn_relay(&self) -> Result<(), String> {
+        let sock_dir = socket_parent(&self.sock_path);
         create_private_directory(&self.data_dir)
             .map_err(|e| format!("Could not prepare relay data directory: {e}"))?;
+        if sock_dir != self.data_dir {
+            create_private_directory(sock_dir)
+                .map_err(|e| format!("Could not prepare relay socket directory: {e}"))?;
+        }
         let exe = std::env::current_exe()
             .map_err(|e| format!("Failed locating current executable for relay spawn: {e}"))?;
+        let relay_data_dir = if sock_dir != self.data_dir {
+            sock_dir
+        } else {
+            self.data_dir.as_path()
+        };
 
         let mut cmd = Command::new(exe);
         cmd.arg("relay")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .env("CHROME_STREAM_DATA_DIR", &self.data_dir)
+            .env("CHROME_STREAM_DATA_DIR", relay_data_dir)
             .env("CHROME_STREAM_RELAY_SOCK", &self.sock_path)
             .env(
                 "CHROME_STREAM_CHROME_DEBUG_PORT",

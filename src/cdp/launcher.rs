@@ -220,6 +220,9 @@ fn launch_with(
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     let mut announced: Option<String> = None;
     loop {
+        if cancelled() {
+            return Err(cancelled_error.into());
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -697,6 +700,50 @@ mod tests {
         .unwrap();
         assert_eq!(reused, url);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn launch_with_aborts_immediately_during_startup_wait_when_cancelled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("csm-launcher-cancel-{}", std::process::id()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let started = Instant::now();
+        let err = launch_with(
+            &root,
+            9222,
+            None,
+            |_| Ok(DebugPort::Available),
+            || Ok(49_333),
+            |_args| {
+                let (_tx, rx) = mpsc::channel();
+                // Keep sender alive in background thread so startup wait would block for 8s unless cancelled.
+                thread::spawn(move || {
+                    let _hold = _tx;
+                    thread::sleep(Duration::from_millis(80));
+                    cancel_bg.store(true, Ordering::SeqCst);
+                    thread::sleep(Duration::from_secs(2));
+                });
+                Ok(rx)
+            },
+            || cancel.load(Ordering::SeqCst),
+        )
+        .expect_err("cancelled launch_with must return Err");
+        assert!(
+            err.contains("cancelled by disconnect"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "launch cancellation took too long: {:?}",
+            started.elapsed()
+        );
         let _ = fs::remove_dir_all(root);
     }
 }

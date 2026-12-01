@@ -555,12 +555,14 @@ fn handle_connect(
                 .unwrap_or(false);
             let code = classify_error_code(&err);
             let msg = error_message(code, lang);
+            let cancelled = code == "connect_cancelled";
             json!({
                 "isError": false,
                 "content": [{ "type": "text", "text": msg }],
                 "structuredContent": {
                     "ok": false,
                     "connected": connected,
+                    "cancelled": cancelled,
                     "connectionMode": st.get("connectionMode").cloned().unwrap_or(Value::Null),
                     "remotePort": st.get("remotePort").cloned().unwrap_or(Value::Null),
                     "locale": lang.as_str(),

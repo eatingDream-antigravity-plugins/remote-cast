@@ -158,7 +158,7 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
   let curLg: PanelLang = host.initialLang ?? pickLg(), T: I18nDict = I18N[curLg] || I18N.en;
   let portF: PortFileInfo | null = boot[K_PF] || null, tabSig = "", qApp = boot[K_QA] || "low";
   let errCode: string | null = null, errRaw: string | null = null, errDet = 0, cErr = false, hadTabs = S[K_TB][K_L] > 0;
-  let isCn: string | 0 = 0, isDisc = 0, isPa = 0, isSw = 0, isSb = !!(boot[K_CN] && (boot[K_SB] === true || (boot[K_PA] === true && boot[K_SB] !== false)));
+  let isCn: string | 0 = 0, isCnCancel = 0, connGen = 0, isDisc = 0, isPa = 0, isSw = 0, isSb = !!(boot[K_CN] && (boot[K_SB] === true || (boot[K_PA] === true && boot[K_SB] !== false)));
   let qMode: QualityMode = (QK[K_INC](cfg[K_DQ]) ? cfg[K_DQ] : K_AU) as QualityMode, lastMode = K_PR, dlgKey = "", imeOn = false, popOn = false, setOn = false;
   let qIn: Array<[InputEventPayload, string | null, number]> = [], inB = 0, inT: Tm = 0, pB = 0, pT: Tm = 0, oT: Tm = 0, oB = 0, urg = 0, act = nowMs(), tT: Tm = 0, dropTimers = (): void => {};
   let pErr = 0, offErr = 0, offUrg = 0, pollSeq = 0, lastFetchAt = boot[K_CN] ? (host.freshBoot ? +(boot.bootTs || nowMs()) : nowMs()) : 0, lastForceAt = 0;
@@ -217,6 +217,11 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
       call: (n: ChromeLogicalTool, a: Record<string, unknown>): Promise<FramePayload | undefined> =>
         destroyed ? Promise.resolve(undefined) : new Promise((s, j) => { const q: J = { n, a, s, j }; isBg(n) ? (bg?.s(undefined), (bg = q)) : hi.push(q); void pump(); }),
       clear: (): void => { bg?.s(undefined); bg = null; while (hi[K_L]) hi.shift()!.s(undefined); },
+      cancelQueuedConn: (): void => {
+        for (let i = hi[K_L] - 1; i >= 0; i--) {
+          if (hi[i].n === "connect" || hi[i].n === "launch") hi.splice(i, 1)[0].s(undefined);
+        }
+      },
     };
   })();
 
@@ -377,17 +382,20 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
     dropIn(); clrTm(1); sView(); saveSwr(); schedOffP();
   };
   const uOff = (): void => {
-    const ok = !!portF?.valid;
+    const ok = !!portF?.valid, cnAct = isCn === K_PR || isCn === "launch";
     if (isSb) {
       tx(D.op, T.sbb); tx(D.ob, isCn === K_RS ? T.rsg : T.rsb); tx(D.orv, isDisc === 2 ? T.tdc : T.rvl); tx(D.ont, T.sbn);
-      hd(D.ol, 1); hd(D.orv, 0); hd(D.dt, 1);
+      hd(D.ol, 1); hd(D.orv, 0); hd(D.ocn, 1); hd(D.dt, 1);
     } else {
       tx(D.op, ok ? (portF?.fallback ? T.rse : T.rmy) : T.nf);
-      tx(D.ob, isCn === K_PR ? T.cn : T.cm); tx(D.ol, isCn === "launch" ? T.cn : T.os); tx(D.ont, T.oss);
-      hd(D.ol, 0); hd(D.orv, 1); hd(D.dt, 0);
+      tx(D.ob, isCn === K_PR ? T.cn : T.cm); tx(D.ol, isCn === "launch" ? T.cn : T.os);
+      tx(D.ocn, isCnCancel ? T.ca_ing : T.ca_cn);
+      tx(D.ont, isCn === K_PR ? T.cn_hint : T.oss);
+      hd(D.ol, 0); hd(D.orv, 1); hd(D.ocn, !cnAct); hd(D.dt, 0);
       if (!ok && D.dt && !D.dt[K_DS].u) D.dt.open = true;
     }
     syncBnr(); disN(isCn || isDisc || !canCall(), "ob", "ol", "orv");
+    disN(isCnCancel || !cnAct || !canCall(), "ocn");
     syncDots();
   };
   const sView = (): void => { const off = !S.on || isSb; hd(D.vo, !off); hd(D.vn, off); !off ? (clrTm(0), syncBnr(), syncPauseUi(), fitStage()) : (clsP(), clrTm(1), hideCvs(), setSw(0), uOff()); };
@@ -479,7 +487,7 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
         ["section.f", 0,
           [".oh", 0, mkEmblem("od", 1), [okI ? "s.bd.ok#op" : "s.bd#op"]],
           [".r#oe!", 0, ["s.mt#om"], [".da", 0, ["!#ob2!", ".i=dt"], ["!#or", ".i=rt"]], [".mn.ed2#od2!"]],
-          ["!.bp#ob"], ["!.bs#ol"], ["!.dg#orv!"], ["s.nt#ont", ".i=oss"],
+          ["!.bp#ob"], ["!.bs#ol"], ["!.dg#orv!"], ["!#ocn!"], ["s.nt#ont", ".i=oss"],
           ["details.d#dt", okI ? "" : "open=", ["summary", ".i=ht"], ["ol.ol", 0, ...[0, 1, 2].map(gLi)]]
         ]
       ],
@@ -571,6 +579,7 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
       ["ob", resOr(() => conn(K_PR))],
       ["or", () => (ready ? canCall() && resOr(() => conn(lastMode, 1))() : host.onReconnect?.())],
       ["ol", () => void conn("launch", 1)],
+      ["ocn", () => void cancelConn()],
       ["nt n2", openNT], ["n3 dc", () => void doDisc(K_SB)], ["n4 rv orv", () => void doDisc("revoke")],
       ["er", () => (ready ? (setErr(), askUrg(1)) : host.onReconnect?.())], ["dx", () => setErr()], ["eb ob2", tDet],
       ["sn", () => { S.fh = ""; S.cr = S.id = false; act = nowMs(); setPop(false); toast(T.trf); void poll(1); }],
@@ -677,9 +686,11 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
     });
     ck(doc, (e: Event) => { const el = e[K_TR] as Element | null; if (popOn && !el?.closest?.("#pp,#bq")) setPop(false); if (setOn && !el?.closest?.("#sw,#bg,#bg0")) setSet(false); });
     on(doc, K_KD, (e: KeyboardEvent) => {
-      if (embedded && !root.contains?.(e[K_TR] as Node | null)) return;
+      const tr = e[K_TR] as Node | null;
+      if (embedded && (!actv() || (tr && tr !== doc && tr !== doc.body && tr !== doc.documentElement && !root.contains?.(tr)))) return;
       if ((e.metaKey || e.ctrlKey) && low(e.key) === "l" && S.on && !isSb) { pd(e); D.ui[K_FC](); D.ui.select(); }
       else if (e.key === K_ES && (popOn || setOn)) { pd(e); (popOn ? (setPop(false), D.bq) : (setSet(false), S.on && !isSb ? D.bg : D.bg0))[K_FC](); }
+      else if (e.key === K_ES && !S.on && (isCn === K_PR || isCn === "launch") && !isCnCancel) { pd(e); void cancelConn(); }
     });
   };
 
@@ -851,24 +862,52 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
       }
     }
   };
+  const cancelConn = async (): Promise<void> => {
+    if (destroyed || isCnCancel || !(isCn === K_PR || isCn === "launch") || !canCall()) return;
+    const gen = ++connGen;
+    isCnCancel = 1; setErr(); uOff();
+    rpcSc.cancelQueuedConn();
+    let d: FramePayload | undefined;
+    let failed: unknown = null;
+    try {
+      // Bypass rpcSc serial queue so cancel aborts an in-flight connect/launch immediately.
+      const res = await host.callTool("disconnect", { mode: "revoke" });
+      if (res && !res.superseded) d = res.structuredContent;
+      if (!res || res.ok === false || res.isError || d?.ok === false || d?.unconfirmed) {
+        failed = d?.[K_ERR] || res?.text || true;
+      }
+    } catch (e) { failed = e; }
+    if (destroyed || gen !== connGen) return;
+    isCn = 0; isCnCancel = 0;
+    if (failed) {
+      const code = d ? eCode(d, "ed") : failed === true ? "ed" : mapBridgeErrorKey(eRaw(failed));
+      goOff(code, failed === true ? d?.[K_ERR] : failed, d?.[K_PF]);
+      return;
+    }
+    goOff(null, null, d?.[K_PF]);
+    toast(T.tca);
+  };
   const conn = async (mode = K_PR, f = 0): Promise<void> => {
     if (destroyed || isCn || !canCall()) return;
-    lastMode = mode; isCn = mode; pollSeq++; setErr(); clrTm(0); if (!S.on) uOff();
+    const gen = ++connGen;
+    lastMode = mode; isCn = mode; isCnCancel = 0; pollSeq++; setErr(); clrTm(0); if (!S.on) uOff();
     const ep = S.ep, t0 = pNow(), rem = mode === "launch";
     try {
       const c = await rpcSc.call(rem ? "launch" : "connect", !rem && mode !== K_AU ? { ...qArgs(), mode } : qArgs());
-      if (destroyed) return;
-      if (!c?.[K_CN]) { isCn = 0; goOff(eCode(c, "e_not_detected"), c?.[K_ERR], c?.[K_PF]); return; }
+      if (destroyed || gen !== connGen) return;
+      if (c?.cancelled || c?.[K_EC] === "connect_cancelled") { isCn = 0; isCnCancel = 0; goOff(null, null, c?.[K_PF]); return; }
+      if (!c?.[K_CN]) { isCn = 0; isCnCancel = 0; goOff(eCode(c, "e_not_detected"), c?.[K_ERR], c?.[K_PF]); return; }
       act = nowMs(); S.on = S.st = true; S.pa = S.id = isSb = false; S.pe = +(c[K_PE] ?? 0) || 0;
       setPf(c); if (c[K_AT]) S.aid = c[K_AT]; syncTabList(c);
       S.dlg = c[K_DLG] || null; S.nt = isNoTabsPayload(c);
-      if (S.nt) { isCn = 0; sView(); saveSwr(); liveSched(); return; }
+      if (S.nt) { isCn = 0; isCnCancel = 0; sView(); saveSwr(); liveSched(); return; }
       const d = await reqFrame(f || 1, 0, 0);
-      if (destroyed) return;
-      isCn = 0; lastFetchAt = nowMs(); pErr = offErr = 0; onPoll(d, rnd(pNow() - t0), ep); liveSched();
+      if (destroyed || gen !== connGen) return;
+      isCn = 0; isCnCancel = 0; lastFetchAt = nowMs(); pErr = offErr = 0; onPoll(d, rnd(pNow() - t0), ep); liveSched();
     } catch (err) {
-      isCn = 0;
-      if (!destroyed) S.on && isTE(err) ? recover() : S.on ? (sView(), setBErr(err), liveSched()) : goOff(mapBridgeErrorKey(eRaw(err)), eRaw(err));
+      if (destroyed || gen !== connGen) return;
+      isCn = 0; isCnCancel = 0;
+      S.on && isTE(err) ? recover() : S.on ? (sView(), setBErr(err), liveSched()) : goOff(mapBridgeErrorKey(eRaw(err)), eRaw(err));
     }
   };
   const forceNow = (): void => {
@@ -902,6 +941,7 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
     if (d[K_AT] && !synced) S.aid = d[K_AT];
     syncTabList(d); setDlg(d, 0);
     if (d[K_CN]) {
+      if (isCn) { connGen++; isCn = 0; isCnCancel = 0; }
       S.on = true; S.nt = isNoTabsPayload(d); act = lastFetchAt = nowMs();
       isSb = d[K_SB] === true || sbM || (S.pa && (!wasLive || !painted) && d[K_SB] !== false);
       if (d[K_EC] || d[K_ERR]) setPErr(d); sView(); uTabs(); uSt(); saveSwr();
@@ -926,7 +966,7 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
     setConnectionState({ ready: r, canCallTools: c }): void {
       ready = r ? 1 : 0; canTools = c ? 1 : 0;
       if (r && !c) setErr("b_notools");
-      if (!r || !c) { pollSeq++; clr2(); rpcSc.clear(); }
+      if (!r || !c) { connGen++; isCn = 0; isCnCancel = 0; pollSeq++; clr2(); rpcSc.clear(); }
       uOff(); syncPauseUi();
     },
     applyToolResult,

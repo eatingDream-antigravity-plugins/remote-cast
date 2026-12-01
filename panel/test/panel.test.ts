@@ -1540,4 +1540,90 @@ describe("Remote Cast panel kit invariants & Wave 2 regressions", () => {
       (globalThis as any).Image = origImage;
     }
   });
+
+  it("shows enabled Cancel button during Chrome authorization and aborts out-of-band without error banner", async () => {
+    const h = bootPanel(
+      { connected: false, portFile: { valid: true, port: 9222 } },
+      { navLang: "zh-CN" }
+    );
+    try {
+      await new Promise((r) => setTimeout(r, 15));
+      const ob = h.els.get("ob")!;
+      const ol = h.els.get("ol")!;
+      const ocn = h.els.get("ocn")!;
+      const ont = h.els.get("ont")!;
+      const oe = h.els.get("oe")!;
+      assert.equal(ocn.hidden, true, "Cancel button must stay hidden when idle");
+
+      // Click "连接本机 Chrome" -> starts in-flight chrome_stream_connect waiting on Chrome Allow dialog.
+      ob.listeners.get("click")![0]({});
+      await Promise.resolve();
+      const connReq = h.posted.find((m) => m.params?.name === "chrome_stream_connect");
+      assert.ok(connReq, "must dispatch chrome_stream_connect");
+      assert.equal(ob.disabled, true);
+      assert.equal(ol.disabled, true);
+      assert.equal(ocn.hidden, false, "Cancel button must be visible while connecting");
+      assert.equal(ocn.disabled, false, "Cancel button must be clickable while connecting");
+      assert.equal(ocn.textContent, I18N["zh-CN"].ca_cn);
+      assert.equal(ont.textContent, I18N["zh-CN"].cn_hint);
+
+      // Click Cancel while chrome_stream_connect is STILL unresolved (must bypass rpcSc serial queue!).
+      ocn.listeners.get("click")![0]({});
+      await Promise.resolve();
+      const discReq = h.posted.find((m) => m.params?.name === "chrome_stream_disconnect");
+      assert.ok(discReq, "Cancel must send chrome_stream_disconnect immediately while connect is in flight");
+      assert.equal(discReq.params?.arguments?.mode, "revoke");
+      assert.equal(ocn.disabled, true, "Cancel button disables while cancelling to prevent double-click");
+      assert.equal(ocn.textContent, I18N["zh-CN"].ca_ing);
+
+      // Complete disconnect first, then late cancelled connect reply -> zero error banner, buttons re-enabled.
+      h.msgHandler({
+        source: h.win.parent,
+        data: { jsonrpc: "2.0", id: discReq.id, result: { structuredContent: { ok: true, connected: false, mode: "revoke" } } },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(ocn.hidden, true, "Cancel button hides once cancel completes");
+      assert.equal(ob.disabled, false, "Connect button re-enables immediately after cancel");
+      assert.equal(ol.disabled, false, "Separate Chrome button re-enables immediately after cancel");
+      assert.equal(oe.hidden, true, "No error banner after user-initiated cancel");
+
+      h.msgHandler({
+        source: h.win.parent,
+        data: {
+          jsonrpc: "2.0",
+          id: connReq.id,
+          result: {
+            structuredContent: {
+              ok: false,
+              connected: false,
+              cancelled: true,
+              errorCode: "connect_cancelled",
+              error: I18N["zh-CN"].e_connect_cancelled,
+            },
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(oe.hidden, true, "Late cancelled connect response must NOT flash an error banner");
+
+      // Also verify Escape key cancels an in-flight launch ("打开独立 Chrome").
+      ol.listeners.get("click")![0]({});
+      await Promise.resolve();
+      const launchReq = h.posted.find((m) => m.params?.name === "chrome_stream_launch");
+      assert.ok(launchReq);
+      assert.equal(ocn.hidden, false);
+      assert.equal(ocn.disabled, false);
+
+      let prevented = false;
+      for (const fn of h.doc.listeners.get("keydown") || []) {
+        fn({ key: "Escape", target: h.doc.body, preventDefault() { prevented = true; } });
+      }
+      await Promise.resolve();
+      assert.equal(prevented, true);
+      const discCalls = h.posted.filter((m) => m.params?.name === "chrome_stream_disconnect");
+      assert.equal(discCalls.length, 2, "Escape while launching must also dispatch out-of-band disconnect");
+    } finally {
+      h.cleanup();
+    }
+  });
 });
