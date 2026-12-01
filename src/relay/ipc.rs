@@ -97,6 +97,8 @@ pub(crate) fn send_fd(stream: &UnixStream, fd: RawFd) -> io::Result<()> {
     }
 }
 
+// `msg_controllen` and `cmsg_len` are `u32` on macOS/musl and `usize` on Linux glibc.
+#[allow(clippy::unnecessary_cast)]
 pub(crate) fn recv_fd(stream: &UnixStream) -> io::Result<OwnedFd> {
     let mut byte = [0u8; 1];
     let mut iov = libc::iovec {
