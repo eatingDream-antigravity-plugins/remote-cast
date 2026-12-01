@@ -256,12 +256,25 @@ export class AdaptiveBandwidthController {
   private _f = 0;
   private _s = 0;
   private _u = 0;
+  private _b = 0;
 
   constructor(m: QualityMode | string = "auto") {
     this.mode = m;
     this[K_ET] = (m === "auto" ? "low" : m) as QualityTier;
     this[K_EW] = this.lastNetRttMs = this[K_BG] = 0;
     this.wheelCoalesceMs = 75;
+  }
+
+  seedRtt(rttMs: number): void {
+    const r = rd(+rttMs || 0);
+    if (r <= 0) return;
+    this.lastNetRttMs = this[K_EW] = this._b = r;
+    this._c = true;
+    if (this.mode === "auto") this[K_ET] = this._t(r, 0, r);
+  }
+
+  canLongPoll(): boolean {
+    return this._c && this[K_EW] > 0 && this[K_EW] <= 100;
   }
 
   setMode(m: string): void {
@@ -280,16 +293,24 @@ export class AdaptiveBandwidthController {
   }
 
   recordSample({ totalMs: tm, serverMs: sm = 0, imageBytes: ib = 0, now: nw = Date.now() }: SampleInput): SampleResult {
-    const s = this, net = mx(1, rd((+tm || 0) - mx(0, +sm || 0)));
+    const s = this, rawNet = mx(1, rd((+tm || 0) - mx(0, +sm || 0)));
+    let net = rawNet;
+    if (ib <= 0) {
+      s._b = s._b > 0 ? rd(s._b * 0.6 + rawNet * 0.4) : rawNet;
+    } else if (s._b > 0 && rawNet > s._b) {
+      net = rawNet - mn(rawNet - s._b, rd(ib / 100));
+    } else if (s._b <= 0 && ib > 24000) {
+      net = mx(1, rawNet - mn(rd(rawNet * 0.6), rd((ib - 24000) / 120)));
+    }
     const r = !s._c || s[K_EW] <= 0 ? net : rd(s[K_EW] * 0.75 + net * 0.25);
     const prev = s[K_ET];
     s.lastNetRttMs = net;
     s[K_EW] = r;
     if (s.mode === "auto") {
-      const want = s._t(r, ib, net);
+      const want = s._t(r, ib, rawNet);
       if (!s._c) (s._c = true), (s[K_ET] = want), (s._f = s._s = 0), (s._u = nw);
       else {
-        const ci = tIx(prev), di = tIx(want), ri = tIx(s._t(net, ib, net));
+        const ci = tIx(prev), di = tIx(want), ri = tIx(s._t(net, ib, rawNet));
         const up = prev === "ultra" ? 520 : prev === "low" ? 240 : 100;
         di < ci && ri < ci
           ? ((s._f = 0), ++s._s >= 2 && ((s[K_ET] = TIERS[mx(di, ri)]), (s._s = 0)))
@@ -320,18 +341,19 @@ export class AdaptiveBandwidthController {
     errCount: ec = 0,
     settled: st = false,
   }: PollTimingInput = {}): PollTimingResult {
-    const r = this[K_EW], m = eb(ec);
-    const p = (waitMs: number, nextDelayMs: number): PollTimingResult => ({ waitMs, nextDelayMs });
+    const r = this[K_EW], m = eb(ec), canWait = this.canLongPoll() && !ib;
+    const p = (waitMs: number, nextDelayMs: number): PollTimingResult => ({ waitMs: canWait ? waitMs : 0, nextDelayMs });
     const t3 = (a: number, b: number, c: number): number => (r > 700 ? a : r > 350 ? b : c);
     const fl = (b: number): number => mx(b, mn(15e3, rd(r * 3)));
     return h ? p(0, this._bg(h, m, tierVal(r, 12e3, 8e3, 4e3, 2e3)))
       : si && !ib ? p(0, fl(mn(2e4, 4e3 * m)))
-      : ib ? p(r > 350 ? 220 : 140, clamp(rd(r * 0.3), 75, 220))
-      : ec > 0 ? p(0, fl(mn(16e3, (im < 3500 ? 1e3 : im < 12e3 ? 1500 : 2e3) * m)))
-      : st && im >= 1e3 ? p(1400, fl(t3(600, 350, 180)))
-      : im < 3500 ? p(r > 350 ? 280 : 180, t3(300, 160, 50))
-      : im < 12e3 ? p(1350, fl(t3(800, 450, 240)))
-      : p(1400, fl(t3(2400, 1600, 1100)));
+      : ib ? p(140, r >= 180 ? (r > 700 ? 35 : 12) : clamp(rd(r * 0.3), 35, 75))
+      : ec > 0 ? p(0, fl(mn(16e3, (im < 4e3 ? 1e3 : im < 15e3 ? 1500 : 2e3) * m)))
+      : im >= 3e4 ? p(1400, fl(t3(2400, 1600, 1100)))
+      : st && im >= 1e3 ? p(1400, im < 15e3 ? (r >= 180 ? clamp(420 - r, 110, 240) : 180) : t3(650, 420, 260))
+      : im < 4e3 ? p(180, r >= 180 ? (r > 700 ? 40 : 12) : 45)
+      : im < 15e3 ? p(450, r >= 180 ? (r > 700 ? 75 : clamp(312 - r, 12, 140)) : 140)
+      : p(900, t3(650, 420, 260));
   }
 
   computeOfflinePollDelay({ hidden: h = false, errCount: ec = 0 }: { hidden?: boolean; errCount?: number } = {}): number {

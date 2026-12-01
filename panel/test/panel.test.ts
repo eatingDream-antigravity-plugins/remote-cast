@@ -1378,4 +1378,166 @@ describe("Remote Cast panel kit invariants & Wave 2 regressions", () => {
     for (const v of docListeners.values()) assert.equal(v, 0);
     for (const v of winListeners.values()) assert.equal(v, 0);
   });
+
+  it("simulates a 280ms–300ms Remote Control WAN link: cold waitMs === 0, 1-RTT piggyback input paint, maxInFlight === 1, and >= 3 fps on 1Hz changing page", async () => {
+    const els = new Map<string, MockElement>();
+    let drawCalls = 0;
+    const mk = (tag = "div"): MockElement => {
+      const attrs = new Map<string, string>(), ls = new Map<string, Array<(a?: any) => void>>(), kids: MockElement[] = [], cls = new Set<string>();
+      let id0 = "";
+      const n: MockElement = {
+        tagName: tag.toUpperCase(),
+        style: { setProperty() {}, colorScheme: "", backgroundColor: "", transform: "", left: "", top: "" },
+        dataset: {}, hidden: false, disabled: false, open: false, textContent: "", value: "", title: "",
+        clientWidth: 640, clientHeight: 400, children: kids, listeners: ls,
+        get className() { return [...cls].join(" "); },
+        set className(v: string) { cls.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach((c) => cls.add(c)); },
+        classList: { toggle(c, f) { const on = f !== undefined ? !!f : !cls.has(c); on ? cls.add(c) : cls.delete(c); return on; }, add(c) { cls.add(c); }, remove(c) { cls.delete(c); }, contains(c) { return cls.has(c); } },
+        get id() { return id0; }, set id(v: string) { id0 = String(v || ""); if (id0) els.set(id0, n); },
+        get firstChild() { return kids[0] || null; }, get lastChild() { return kids[kids.length - 1] || null; }, get nextSibling() { return null; },
+        setAttribute(k, v) { attrs.set(k, String(v)); }, getAttribute(k) { return attrs.get(k) ?? null; },
+        addEventListener(e, f) { if (!ls.has(e)) ls.set(e, []); ls.get(e)!.push(f); },
+        removeEventListener(e, f) { ls.set(e, (ls.get(e) || []).filter((x) => x !== f)); },
+        querySelector() { return mk(); }, querySelectorAll() { return []; },
+        append(...xs) { for (const x of xs) if (x) kids.push(x); }, appendChild(x) { if (x) kids.push(x); return x; },
+        replaceChildren(...xs) { kids.length = 0; n.append(...xs); }, insertBefore(x) { if (x) kids.push(x); return x; },
+        remove() {}, contains(x) { return !!x && (x === n || kids.some((c) => c.contains(x))); }, closest() { return null; }, focus() {}, select() {},
+        getContext() { return { drawImage() { drawCalls += 1; } }; },
+        getBoundingClientRect() { return { left: 0, right: 640, top: 0, bottom: 400, width: 640, height: 400 }; },
+      };
+      return n;
+    };
+
+    const origNow = Date.now, origPerfNow = globalThis.performance.now.bind(globalThis.performance);
+    const origSetTimeout = globalThis.setTimeout, origClearTimeout = globalThis.clearTimeout, origImage = (globalThis as any).Image;
+    let simNow = 50_000, nextTimerId = 1, inFlight = 0, maxInFlight = 0, frameCalls = 0, inputCalls = 0, seq = 1;
+    const timers = new Map<number, { due: number; fn: () => void }>(), seenColdWaitMs: number[] = [];
+
+    Date.now = () => simNow;
+    Object.defineProperty(globalThis.performance, "now", { configurable: true, value: () => simNow });
+    (globalThis as any).setTimeout = (fn: () => void, ms = 0) => {
+      const id = nextTimerId++;
+      timers.set(id, { due: simNow + Math.max(0, Number(ms) || 0), fn });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    };
+    (globalThis as any).clearTimeout = (id: number) => { timers.delete(Number(id)); };
+    (globalThis as any).Image = class MockImg {
+      decoding = "async"; naturalWidth = 960; naturalHeight = 600; complete = true; onload: (() => void) | null = null; src = "";
+      decode() { return Promise.resolve(); }
+    };
+
+    const advanceTo = async (targetMs: number) => {
+      while (simNow < targetMs) {
+        let earliestId = -1, earliestDue = Infinity;
+        for (const [id, entry] of timers) if (entry.due <= targetMs && entry.due < earliestDue) { earliestDue = entry.due; earliestId = id; }
+        if (earliestId === -1) { simNow = targetMs; await Promise.resolve(); await Promise.resolve(); break; }
+        simNow = earliestDue;
+        const entry = timers.get(earliestId)!;
+        timers.delete(earliestId);
+        entry.fn();
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+      }
+    };
+
+    const root = mk("div");
+    const fakeDoc = {
+      ...mk("document"), documentElement: mk("html"), body: mk("body"), visibilityState: "visible",
+      createElement: (t: string) => mk(t), createElementNS: (_: string, t: string) => mk(t),
+      createTextNode: (t: string) => ({ nodeType: 3, textContent: String(t) }),
+    } as unknown as Document;
+
+    const baseFrame = {
+      connected: true, activeTargetId: "t-ntp", epoch: 1, tabsHash: "th-ntp",
+      page: { title: "New Tab", url: "chrome://newtab/", viewportWidth: 1280, viewportHeight: 800 },
+      crisp: false, format: "jpeg", qualityApplied: "medium",
+    };
+
+    const handle = mountChromeView(root as unknown as HTMLElement, {
+      doc: fakeDoc, embedded: true, initialReady: true, initialCanCallTools: true, initialLang: "en",
+      initialBoot: {
+        connected: true, connectionMode: "personal", activeTargetId: "t-ntp", epoch: 1,
+        tabs: [{ targetId: "t-ntp", title: "New Tab", url: "chrome://newtab/" }], tabsHash: "th-ntp", settingsGen: 3,
+        settings: { lang: "en", defaultQuality: "auto", defaultConnectMode: "auto", bgPollIntervalSec: 0, idlePauseSec: 12 },
+      },
+      callTool: (tool, args) => {
+        inFlight += 1; maxInFlight = Math.max(maxInFlight, inFlight);
+        if (inFlight > 1) { inFlight -= 1; return Promise.reject(new Error("Too many concurrent tool calls")); }
+        if (tool === "frame" && frameCalls === 0) seenColdWaitMs.push(Number(args.waitMs ?? -1));
+        const wanRtt = tool === "input" ? 280 : 300, srvMs = tool === "input" ? 18 : 12;
+        return new Promise((resolve) => {
+          const id = nextTimerId++;
+          timers.set(id, {
+            due: simNow + wanRtt + srvMs,
+            fn: () => {
+              inFlight -= 1;
+              if (tool === "input") {
+                inputCalls += 1; seq += 1;
+                assert.equal(args.includeFrame, true, "interactive input must request piggyback frame");
+                assert.equal(args.knownSettingsGen, 3, "input must pass knownSettingsGen");
+                resolve({
+                  ok: true,
+                  structuredContent: {
+                    ...baseFrame, ok: true, changed: true, unchanged: false, seq,
+                    frameHash: `fh-click-${seq}`, imageBytes: 11_200,
+                    imageDataUrl: "data:image/jpeg;base64,/9j/4AAQSkZJRg==", serverMs: srvMs,
+                  },
+                });
+                return;
+              }
+              frameCalls += 1;
+              assert.equal(args.waitMs, 0, "WAN and cold-start frame polls must keep waitMs === 0");
+              const fh = `fh-clock-${Math.floor((simNow - 50_000) / 1000)}`, changed = args.lastFrameHash !== fh;
+              if (changed) seq += 1;
+              resolve({
+                ok: true,
+                structuredContent: {
+                  ...baseFrame, changed, unchanged: !changed, seq, frameHash: fh,
+                  imageBytes: changed ? 12_400 : 0, serverMs: srvMs,
+                  ...(changed ? { imageDataUrl: "data:image/jpeg;base64,/9j/4AAQSkZJRg==" } : {}),
+                },
+              });
+            },
+          });
+        });
+      },
+    });
+
+    try {
+      handle.bootPoll();
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+      assert.deepEqual(seenColdWaitMs, [0], "cold-start frame poll must never hold maxInFlight=1 open with waitMs > 0");
+
+      // Finish cold-start frame #1 at +312ms
+      await advanceTo(50_320);
+      assert.equal(frameCalls, 1);
+      const drawsBeforeClick = drawCalls;
+
+      // User clicks at t = 50_325ms -> piggyback frame paints in 1 WAN RTT (~298ms, before any 2nd frame RPC!)
+      const vc = els.get("vc")!;
+      vc.listeners.get("mousedown")![0]({ button: 0, clientX: 200, clientY: 150, detail: 1, preventDefault() {} });
+      vc.listeners.get("mouseup")?.[0]?.({ button: 0, clientX: 200, clientY: 150, detail: 1, preventDefault() {} });
+      const framesAtClick = frameCalls;
+      await advanceTo(50_635);
+      assert.equal(inputCalls, 1);
+      assert.equal(frameCalls, framesAtClick, "post-click frame must arrive on the input RPC itself without waiting for a 2nd frame RPC");
+      assert.ok(drawCalls > drawsBeforeClick, "piggybacked frame must paint canvas immediately in 1 WAN RTT");
+
+      // Now watch the 1Hz changing clock for 6.5 seconds without clicking (crossing the old 3.5s r*3 cliff!)
+      const framesBeforeWatch = frameCalls;
+      const drawsBeforeWatch = drawCalls;
+      await advanceTo(57_135);
+      const watchFrames = frameCalls - framesBeforeWatch;
+      const watchFps = watchFrames / 6.5;
+      assert.ok(watchFps >= 3.0, `expected >= 3.0 fps poll cadence on 300ms WAN link across 6.5s watch, got ${watchFps.toFixed(2)} fps (${watchFrames} polls)`);
+      assert.ok(drawCalls - drawsBeforeWatch >= 6, `expected all 6+ 1Hz clock updates painted promptly, got ${drawCalls - drawsBeforeWatch}`);
+      assert.equal(maxInFlight, 1, "maxInFlight must remain strictly === 1");
+    } finally {
+      handle.destroy();
+      Date.now = origNow;
+      Object.defineProperty(globalThis.performance, "now", { configurable: true, value: origPerfNow });
+      (globalThis as any).setTimeout = origSetTimeout;
+      (globalThis as any).clearTimeout = origClearTimeout;
+      (globalThis as any).Image = origImage;
+    }
+  });
 });

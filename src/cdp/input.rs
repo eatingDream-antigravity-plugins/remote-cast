@@ -48,6 +48,16 @@ impl InputDispatcher {
             }
             Ok(res)
         };
+        let pre_input_seq = {
+            let mut cap = client.capture.lock().unwrap();
+            if params.rtt_ms > 0.0 || params.quality_preset != "auto" {
+                cap.select_profile(
+                    &params.quality_preset,
+                    (params.rtt_ms > 0.0).then_some(params.rtt_ms),
+                );
+            }
+            cap.frame_seq
+        };
         let mut was_idle_paused = false;
         let mut tab_mutated = false;
         let mut nav_mutated = false;
@@ -540,6 +550,7 @@ impl InputDispatcher {
         let (wake_tid, wake_q) = {
             let cap = client.capture.lock().unwrap();
             let need_sc = !is_paused_now
+                && !params.include_frame
                 && (was_idle_paused
                     || (tab_mutated
                         && active_now.is_some()
@@ -590,11 +601,19 @@ impl InputDispatcher {
             "epoch": epoch,
             "tabsHash": t_hash,
             "seq": seq,
-            "serverMs": t_start.elapsed().as_millis() as u64,
         });
         if tab_mutated || nav_mutated {
             resp["tabs"] = json!(tabs);
         }
+        crate::cdp::capture::piggyback_post_input_frame(
+            client,
+            &mut resp,
+            &params,
+            pre_input_seq,
+            &tabs,
+            tab_mutated || nav_mutated,
+        );
+        resp["serverMs"] = json!(t_start.elapsed().as_millis() as u64);
         Ok(resp)
     }
 
@@ -850,6 +869,7 @@ mod tests {
                 target_id: None,
                 target_epoch: None,
                 events,
+                ..Default::default()
             },
         )
         .unwrap_err();

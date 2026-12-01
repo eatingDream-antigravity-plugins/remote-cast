@@ -12,10 +12,20 @@ pub const STAGE_URI: &str = "ui://chrome-stream-mcp/stage";
 pub const APP_MIME: &str = "text/html;profile=mcp-app";
 
 pub fn attach_settings_snapshot(val: &mut Value, settings: Option<&Arc<SettingsStore>>) {
+    attach_settings_snapshot_since(val, settings, 0);
+}
+
+pub fn attach_settings_snapshot_since(
+    val: &mut Value,
+    settings: Option<&Arc<SettingsStore>>,
+    known_gen: u64,
+) {
     let Some(store) = settings else {
         return;
     };
-    let mut snap = store.snapshot();
+    let Some(mut snap) = store.snapshot_since(known_gen) else {
+        return;
+    };
     if let Some(snap_obj) = snap.as_object_mut() {
         snap_obj.remove("settingsPath");
     }
@@ -49,8 +59,8 @@ pub fn redact_relay_payload(val: &mut Value) {
 }
 
 pub fn tool_definitions(include_app_only: bool) -> Value {
-    let mut tools = json!([
-        {
+    let mut tools = vec![
+        json!({
             "name": "chrome_stream_stage",
             "title": "Remote Cast",
             "description": "Open the Remote Cast live browser stage to view and interactively control local Google Chrome tabs without auto-connecting.",
@@ -70,8 +80,8 @@ pub fn tool_definitions(include_app_only: bool) -> Value {
                     ]
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "chrome_stream_connect",
             "title": "Connect Remote Cast",
             "description": "Connect or verify the persistent local Chrome DevTools session and warm the active tab screencast.",
@@ -84,8 +94,8 @@ pub fn tool_definitions(include_app_only: bool) -> Value {
                 },
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "chrome_stream_frame",
             "title": "Poll Screencast Frame",
             "description": "App-only tool: poll the active tab screencast frame, tab state, and modal JS dialog status without auto-dialing when disconnected.",
@@ -98,6 +108,7 @@ pub fn tool_definitions(include_app_only: bool) -> Value {
                     "if_hash": { "type": "string" },
                     "ifHash": { "type": "string" },
                     "knownTabsHash": { "type": "string" },
+                    "knownSettingsGen": { "type": "integer", "minimum": 0 },
                     "qualityPreset": { "type": "string", "enum": ["auto", "ultra", "low", "medium", "high"] },
                     "rttMs": { "type": "number", "minimum": 0 },
                     "waitMs": { "type": "integer", "minimum": 0, "maximum": 1500 },
@@ -110,8 +121,8 @@ pub fn tool_definitions(include_app_only: bool) -> Value {
                     "visibility": ["app"]
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "chrome_stream_input",
             "title": "Dispatch Interactive Input Batch",
             "description": "App-only tool: dispatch coalesced mouse, drag, wheel, touch, keyboard, shortcut, IME, dialog, navigation, and tab events.",
@@ -120,6 +131,13 @@ pub fn tool_definitions(include_app_only: bool) -> Value {
                 "properties": {
                     "targetId": { "type": "string" },
                     "targetEpoch": { "type": "integer", "minimum": 0 },
+                    "includeFrame": { "type": "boolean" },
+                    "sinceSeq": { "type": "integer", "minimum": 0 },
+                    "lastFrameHash": { "type": "string" },
+                    "knownTabsHash": { "type": "string" },
+                    "knownSettingsGen": { "type": "integer", "minimum": 0 },
+                    "qualityPreset": { "type": "string", "enum": ["auto", "ultra", "low", "medium", "high"] },
+                    "rttMs": { "type": "number", "minimum": 0 },
                     "events": {
                         "type": "array",
                         "maxItems": 256,
@@ -178,8 +196,8 @@ pub fn tool_definitions(include_app_only: bool) -> Value {
                     "visibility": ["app"]
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "chrome_stream_disconnect",
             "title": "Disconnect Remote Cast",
             "description": "Stop screencast streaming. Use mode=\"standby\" (recommended) to drop to 0 FPS while keeping Chrome's Allow permission warm, or mode=\"revoke\" (default) to close the debugging session.",
@@ -190,8 +208,8 @@ pub fn tool_definitions(include_app_only: bool) -> Value {
                 },
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "chrome_stream_launch",
             "title": "Launch Separate Chrome",
             "description": "App-only tool: open or reuse an isolated loopback Chrome profile without permission prompts and warm the active tab.",
@@ -208,8 +226,8 @@ pub fn tool_definitions(include_app_only: bool) -> Value {
                     "visibility": ["app"]
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "chrome_stream_config",
             "title": "Configure Remote Cast",
             "description": "App-only tool: read or atomically update Remote Cast settings.json preferences with live hot-reload.",
@@ -245,10 +263,10 @@ pub fn tool_definitions(include_app_only: bool) -> Value {
                     "visibility": ["app"]
                 }
             }
-        }
-    ]);
+        }),
+    ];
     if !include_app_only {
-        tools.as_array_mut().unwrap().retain(|tool| {
+        tools.retain(|tool| {
             tool.pointer("/_meta/ui/visibility")
                 .and_then(Value::as_array)
                 .is_none_or(|visibility| {
@@ -257,7 +275,7 @@ pub fn tool_definitions(include_app_only: bool) -> Value {
                 })
         });
     }
-    tools
+    Value::Array(tools)
 }
 
 #[allow(dead_code)]
@@ -290,6 +308,17 @@ pub fn dispatch_tool_with_context(
         }
         cache.generation()
     });
+    let known_settings_gen = if matches!(name, "chrome_stream_frame" | "chrome_stream_input") {
+        args.get("knownSettingsGen")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut args = args;
+    if let Some(obj) = args.as_object_mut() {
+        obj.remove("knownSettingsGen");
+    }
     let mut out = match name {
         "chrome_stream_stage" => handle_stage(relay, swr_cache),
         "chrome_stream_connect" => handle_connect(relay, "connect", args, Duration::from_secs(70)),
@@ -312,7 +341,7 @@ pub fn dispatch_tool_with_context(
     if let Some(sc) = out.get_mut("structuredContent") {
         redact_relay_payload(sc);
         if name != "chrome_stream_config" && !compact_unchanged {
-            attach_settings_snapshot(sc, settings);
+            attach_settings_snapshot_since(sc, settings, known_settings_gen);
         }
     }
     let sc = out.get("structuredContent");
@@ -801,13 +830,51 @@ fn handle_frame(relay: &Arc<dyn RelayBackend>, args: Value) -> Value {
 
 fn handle_input(relay: &Arc<dyn RelayBackend>, args: Value, revoking: bool) -> Value {
     let t_start = Instant::now();
+    let include_frame = args
+        .get("includeFrame")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let req_target_id = args
+        .get("targetId")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let last_hash = args
+        .get("lastFrameHash")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let known_tabs_hash = args
+        .get("knownTabsHash")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let q_preset = args
+        .get("qualityPreset")
+        .and_then(Value::as_str)
+        .unwrap_or("auto")
+        .to_string();
+    let rtt_ms = args.get("rttMs").and_then(Value::as_f64).unwrap_or(0.0);
+    let profile = resolve_profile(&q_preset, rtt_ms);
+
     match relay.call("input", args, Duration::from_secs(30)) {
         Ok(mut res) => {
             if revoking && (res["ok"] != true || res["connected"] != false) {
                 return unconfirmed_control(current_lang(), "unconfirmed");
             }
+            let elapsed_ms = t_start.elapsed().as_millis() as u64;
+            if include_frame && res["ok"] == true && res.get("changed").is_some() {
+                res = normalize_frame(
+                    res,
+                    req_target_id.as_deref(),
+                    &last_hash,
+                    &known_tabs_hash,
+                    profile.name,
+                    elapsed_ms,
+                );
+                res["ok"] = json!(true);
+            }
             if res.get("serverMs").and_then(|v| v.as_u64()).is_none() {
-                res["serverMs"] = json!(t_start.elapsed().as_millis() as u64);
+                res["serverMs"] = json!(elapsed_ms);
             }
             let label = res.get("error").and_then(Value::as_str).unwrap_or("ok");
             json!({
@@ -1256,6 +1323,118 @@ mod tests {
         );
         assert_eq!(changed["structuredContent"]["changed"], true);
         assert_eq!(changed["structuredContent"]["unchanged"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn input_piggyback_and_known_settings_gen_trim_per_call_overhead() {
+        struct PiggyRelay;
+        impl RelayBackend for PiggyRelay {
+            fn call(
+                &self,
+                method: &str,
+                params: Value,
+                _timeout: Duration,
+            ) -> Result<Value, String> {
+                assert_eq!(method, "input");
+                assert!(params.get("knownSettingsGen").is_none());
+                assert_eq!(params["includeFrame"], true);
+                Ok(json!({
+                    "ok": true,
+                    "connected": true,
+                    "connectionMode": "personal",
+                    "activeTargetId": "t1",
+                    "tabs": [{ "targetId": "t1", "title": "App", "url": "https://app.test" }],
+                    "tabsHash": "th-same",
+                    "changed": true,
+                    "unchanged": false,
+                    "seq": 12,
+                    "frameHash": "fh-12",
+                    "imageBytes": 9,
+                    "imageDataUrl": "data:image/jpeg;base64,QUFB",
+                    "serverMs": 6,
+                }))
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "chrome-stream-piggy-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SettingsStore::new(dir.clone());
+        let relay: Arc<dyn RelayBackend> = Arc::new(PiggyRelay);
+
+        // First call without knownSettingsGen includes initial settings + settingsGen
+        let first = dispatch_tool_with_context(
+            &relay,
+            None,
+            Some(&store),
+            "chrome_stream_input",
+            json!({
+                "targetId": "t1",
+                "includeFrame": true,
+                "knownTabsHash": "th-same",
+                "events": [{ "action": "click", "x": 10, "y": 20 }]
+            }),
+        );
+        let sc1 = &first["structuredContent"];
+        assert_eq!(sc1["ok"], true);
+        assert_eq!(sc1["changed"], true);
+        assert_eq!(sc1["imageDataUrl"], "data:image/jpeg;base64,QUFB");
+        assert!(
+            sc1.get("tabs").is_none(),
+            "matching knownTabsHash must elide tabs"
+        );
+        let gen1 = sc1["settingsGen"].as_u64().unwrap();
+        assert!(sc1.get("settings").is_some());
+
+        // Subsequent call with matching knownSettingsGen & lastFrameHash elides BOTH settings & imageDataUrl
+        let second = dispatch_tool_with_context(
+            &relay,
+            None,
+            Some(&store),
+            "chrome_stream_input",
+            json!({
+                "targetId": "t1",
+                "includeFrame": true,
+                "lastFrameHash": "fh-12",
+                "knownTabsHash": "th-same",
+                "knownSettingsGen": gen1,
+                "events": [{ "action": "click", "x": 12, "y": 24 }]
+            }),
+        );
+        let sc2 = &second["structuredContent"];
+        assert_eq!(sc2["ok"], true);
+        assert_eq!(sc2["changed"], false);
+        assert_eq!(sc2["unchanged"], true);
+        assert!(sc2.get("imageDataUrl").is_none());
+        assert!(
+            sc2.get("settings").is_none(),
+            "matching knownSettingsGen must omit redundant settings JSON"
+        );
+
+        // Updating settings bumps settingsGen so next call with old gen1 receives fresh settings
+        store.update_patch(json!({ "idlePauseSec": 30 })).unwrap();
+        let third = dispatch_tool_with_context(
+            &relay,
+            None,
+            Some(&store),
+            "chrome_stream_input",
+            json!({
+                "targetId": "t1",
+                "includeFrame": true,
+                "knownSettingsGen": gen1,
+                "events": [{ "action": "click", "x": 12, "y": 24 }]
+            }),
+        );
+        assert_eq!(third["structuredContent"]["settings"]["idlePauseSec"], 30);
+        assert!(third["structuredContent"]["settingsGen"].as_u64().unwrap() > gen1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

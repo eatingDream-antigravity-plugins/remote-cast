@@ -60,8 +60,8 @@ describe("Remote Cast panel net-policy.ts", () => {
     s = net.recordSample({ totalMs: 120, serverMs: 50, imageBytes: 10_000, now: 4000 });
     assert.equal(s.effectiveTier, "ultra");
 
-    // Settled crisp still frame switches long-poll to 1400ms
-    assert.equal(net.computePollTiming({ idleMs: 1500, settled: true }).waitMs, 1400);
+    // High RTT (>100ms) keeps server waitMs at 0 so maxInFlight=1 is never held open
+    assert.equal(net.computePollTiming({ idleMs: 1500, settled: true }).waitMs, 0);
 
     // Sustained fast samples (>= 3 consecutive under upgrade threshold after cooldown) step up one tier
     for (let i = 0; i < 6; i++) {
@@ -72,11 +72,22 @@ describe("Remote Cast panel net-policy.ts", () => {
     net.setMode("high");
     assert.equal(net.getEffectiveQuality(), "high");
 
-    // Single severe jitter spike (40, 2000, 40ms) MUST NOT downgrade to low
+    // Single severe jitter spike (40, 2000, 40ms) MUST NOT downgrade to low; fast link (<100ms) allows 1400ms settled long-poll
     const spikeNet = new AdaptiveBandwidthController("auto");
+    assert.equal(spikeNet.computePollTiming({ idleMs: 500 }).waitMs, 0, "cold uncalibrated controller must keep waitMs === 0");
     assert.equal(spikeNet.recordSample({ totalMs: 40, serverMs: 0, imageBytes: 10_000, now: 1000 }).effectiveTier, "high");
+    assert.equal(spikeNet.computePollTiming({ idleMs: 1500, settled: true }).waitMs, 1400);
     assert.equal(spikeNet.recordSample({ totalMs: 2000, serverMs: 0, imageBytes: 10_000, now: 2000 }).effectiveTier, "high");
     assert.equal(spikeNet.recordSample({ totalMs: 40, serverMs: 0, imageBytes: 10_000, now: 3000 }).effectiveTier, "high");
+
+    // Payload-transfer discount: 0-byte baseline (220ms) prevents an 80KB base64 image download (650ms) from inflating ewmaRttMs
+    const wanNet = new AdaptiveBandwidthController("auto");
+    const base = wanNet.recordSample({ totalMs: 225, serverMs: 5, imageBytes: 0, now: 1000 });
+    assert.equal(base.netRttMs, 220);
+    assert.equal(base.ewmaRttMs, 220);
+    const heavy = wanNet.recordSample({ totalMs: 670, serverMs: 20, imageBytes: 80_000, now: 1400 });
+    assert.equal(heavy.netRttMs, 220, "payload transfer overhead must be discounted against 0-byte RTT baseline");
+    assert.equal(heavy.ewmaRttMs, 220);
   });
 
   it("coalesces type, scroll, mousemove, repeatable key, switch_tab, and duplicate close_tab only for matching target+epoch", () => {
@@ -415,17 +426,22 @@ describe("Remote Cast panel net-policy.ts", () => {
     assert.equal(netUltra.computeOfflinePollDelay({ hidden: true }), 10000);
     assert.equal(netUltra.computeOfflinePollDelay({ hidden: true, errCount: 2 }), 30000);
 
-    // Weak-net idle/offline RTT floor: >= max(baseMs, min(15_000, round(ewmaRttMs * 3)))
+    // WAN 300ms active & medium watch (<15s) keeps minimal delay (sustaining >= 3 fps) instead of r * 3 stalls,
+    // while deep idle (>=30s), screencastIdle, errors, and offline probes enforce the r * 3 weak-net floor.
     const net300 = new AdaptiveBandwidthController("auto");
     net300.recordSample({ totalMs: 300, serverMs: 0, imageBytes: 5000, now: 1000 });
-    assert.ok(net300.computePollTiming({ idleMs: 1500, settled: true }).nextDelayMs >= 900);
-    assert.ok(net300.computePollTiming({ idleMs: 4000 }).nextDelayMs >= 900);
-    assert.ok(net300.computePollTiming({ idleMs: 15000 }).nextDelayMs >= 900);
+    assert.equal(net300.computePollTiming({ idleMs: 800 }).waitMs, 0);
+    assert.ok(net300.computePollTiming({ idleMs: 800 }).nextDelayMs <= 30, "active WAN interaction must not sleep 160-300ms after RPC");
+    assert.ok(net300.computePollTiming({ idleMs: 6000, settled: false }).nextDelayMs <= 35, "medium watch on 300ms WAN must sustain >= 3 fps");
+    assert.ok(net300.computePollTiming({ idleMs: 1500, settled: true }).nextDelayMs <= 240);
+    assert.ok(net300.computePollTiming({ idleMs: 30_000 }).nextDelayMs >= 900);
+    assert.ok(net300.computePollTiming({ idleMs: 4000, errCount: 1 }).nextDelayMs >= 900);
+    assert.ok(net300.computePollTiming({ idleMs: 15_000, screencastIdle: true }).nextDelayMs >= 900);
     assert.ok(net300.computeOfflinePollDelay({ hidden: false }) >= 900);
 
     const netExtreme = new AdaptiveBandwidthController("auto");
     netExtreme.recordSample({ totalMs: 6000, serverMs: 0, imageBytes: 5000, now: 1000 });
-    assert.equal(netExtreme.computePollTiming({ idleMs: 4000 }).nextDelayMs, 15000);
+    assert.equal(netExtreme.computePollTiming({ idleMs: 30_000 }).nextDelayMs, 15000);
     assert.equal(netExtreme.computeOfflinePollDelay({ hidden: false }), 15000);
   });
 

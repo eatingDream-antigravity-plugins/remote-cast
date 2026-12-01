@@ -610,6 +610,7 @@ fn dispatch_rpc(
                             target_id,
                             ..Default::default()
                         }],
+                        ..Default::default()
                     })
                     .map_err(|e| e.message),
                 "new" => cdp
@@ -621,6 +622,7 @@ fn dispatch_rpc(
                             url,
                             ..Default::default()
                         }],
+                        ..Default::default()
                     })
                     .map_err(|e| e.message),
                 _ => {
@@ -680,6 +682,7 @@ fn dispatch_rpc(
                     url,
                     ..Default::default()
                 }],
+                ..Default::default()
             })
             .map_err(|e| e.message)
         }
