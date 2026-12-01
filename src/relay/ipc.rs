@@ -28,6 +28,7 @@ pub trait RelayBackend: Send + Sync {
 }
 
 const MAX_PROBE_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_HANDOFF_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const FD_SENTINEL: u8 = b'F';
 
@@ -315,6 +316,96 @@ pub(crate) fn should_recycle_relay(ping: &Value, expected_version: &str) -> bool
     }
     let version = ping.get("version").and_then(Value::as_str).unwrap_or("");
     version != expected_version
+}
+
+pub(crate) fn should_handoff_relay(ping: &Value, expected_version: &str) -> bool {
+    let connected = ping
+        .get("connected")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let connecting = ping
+        .get("connecting")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let handoff = ping
+        .get("handoff")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let version = ping.get("version").and_then(Value::as_str).unwrap_or("");
+    connected && !connecting && handoff && version != expected_version
+}
+
+pub(crate) fn export_session_from_relay(sock_path: &Path) -> io::Result<(OwnedFd, Value)> {
+    let mut stream = connect_socket(sock_path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    writeln!(
+        stream,
+        "{}",
+        json!({ "id": 0, "method": "export_session", "params": {} })
+    )?;
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    read_bounded_line(&mut reader, &mut line, MAX_HANDOFF_RESPONSE_BYTES)?;
+    let mut parsed: Value = serde_json::from_slice(&line)?;
+    if parsed["id"] != 0 || parsed["result"]["ok"] != true || !parsed["result"]["meta"].is_object()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            parsed["error"]
+                .as_str()
+                .unwrap_or("Relay declined live session export"),
+        ));
+    }
+    let meta = parsed["result"]["meta"].take();
+    let mut stream = reader.into_inner();
+    stream.write_all(b"R")?;
+    stream.flush()?;
+    let fd = recv_fd(&stream)?;
+    stream.write_all(b"A")?;
+    let _ = stream.flush();
+    Ok((fd, meta))
+}
+
+pub(crate) fn adopt_session_into_relay(
+    sock_path: &Path,
+    fd: RawFd,
+    meta: &Value,
+) -> io::Result<()> {
+    let mut stream = connect_socket(sock_path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    writeln!(
+        stream,
+        "{}",
+        json!({ "id": 0, "method": "adopt_session", "params": meta })
+    )?;
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    read_bounded_line(&mut reader, &mut line, MAX_PROBE_RESPONSE_BYTES)?;
+    let parsed: Value = serde_json::from_slice(&line)?;
+    if parsed["id"] != 0 || parsed["result"]["ready"] != true {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            parsed["error"]
+                .as_str()
+                .unwrap_or("New relay declined session adoption"),
+        ));
+    }
+    let stream = reader.into_inner();
+    send_fd(&stream, fd)?;
+    let mut reader = BufReader::new(stream);
+    read_bounded_line(&mut reader, &mut line, MAX_PROBE_RESPONSE_BYTES)?;
+    let done: Value = serde_json::from_slice(&line)?;
+    if done["id"] != 0 || done["result"]["adopted"] != true {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            done["error"]
+                .as_str()
+                .unwrap_or("New relay failed adopting Chrome session"),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -724,11 +815,31 @@ impl RelayClient {
             }
         }
 
+        let mut handoff_session: Option<(OwnedFd, Value, Option<u64>)> = None;
         if self.auto_spawn {
             match probe_relay_ping(&self.sock_path) {
                 Ok(ping) => {
                     let keep_existing = if should_recycle_relay(&ping, expected_version) {
                         self.recycle_stale_relay(&ping)
+                    } else if should_handoff_relay(&ping, expected_version) {
+                        let old_pid = ping.get("pid").and_then(Value::as_u64);
+                        match export_session_from_relay(&self.sock_path) {
+                            Ok((fd, meta)) => {
+                                let exited = wait_for_relay_exit(
+                                    &self.sock_path,
+                                    old_pid,
+                                    Duration::from_millis(2500),
+                                );
+                                if !exited {
+                                    eprintln!(
+                                        "[chrome-stream-mcp] relay handoff warning: previous relay did not exit cleanly before respawn"
+                                    );
+                                }
+                                handoff_session = Some((fd, meta, old_pid));
+                                false
+                            }
+                            Err(_) => true,
+                        }
                     } else {
                         true
                     };
@@ -778,8 +889,44 @@ impl RelayClient {
             let sleep_ms = if attempt < 12 { 10 } else { 25 };
             attempt += 1;
             thread::sleep(Duration::from_millis(sleep_ms));
+            if let Some((_, _, old_pid)) = &handoff_session {
+                // Ensure we are talking to the replacement relay rather than a still-exiting old PID.
+                match probe_relay_ping(&self.sock_path) {
+                    Ok(ping)
+                        if old_pid.is_some_and(|old| {
+                            ping.get("pid").and_then(Value::as_u64) == Some(old)
+                        }) =>
+                    {
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        last_err = e.to_string();
+                        continue;
+                    }
+                }
+            }
             match connect_socket(&self.sock_path) {
-                Ok(stream) => return self.attach_stream(stream),
+                Ok(stream) => {
+                    if let Some((handed_fd, meta, _)) = handoff_session.take() {
+                        let mut adopted =
+                            adopt_session_into_relay(&self.sock_path, handed_fd.as_raw_fd(), &meta);
+                        if adopted.is_err() {
+                            thread::sleep(Duration::from_millis(50));
+                            adopted = adopt_session_into_relay(
+                                &self.sock_path,
+                                handed_fd.as_raw_fd(),
+                                &meta,
+                            );
+                        }
+                        if let Err(err) = adopted {
+                            eprintln!(
+                                "[chrome-stream-mcp] relay handoff warning: failed adopting Chrome session into upgraded relay: {err}"
+                            );
+                        }
+                    }
+                    return self.attach_stream(stream);
+                }
                 Err(e) => last_err = e.to_string(),
             }
         }
@@ -1117,6 +1264,30 @@ mod tests {
 
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_handoff_and_recycle_respect_connecting_and_handoff_flags() {
+        assert!(!should_recycle_relay(
+            &json!({ "ok": true, "version": "0.8.1", "connected": false, "connecting": true }),
+            "0.8.3"
+        ));
+        assert!(should_handoff_relay(
+            &json!({ "ok": true, "version": "0.8.3", "connected": true, "connecting": false, "handoff": true }),
+            "0.8.4"
+        ));
+        assert!(!should_handoff_relay(
+            &json!({ "ok": true, "version": "0.8.1", "connected": true, "connecting": false }),
+            "0.8.4"
+        ));
+        assert!(!should_handoff_relay(
+            &json!({ "ok": true, "version": "0.8.3", "connected": true, "connecting": true, "handoff": true }),
+            "0.8.4"
+        ));
+        assert!(!should_handoff_relay(
+            &json!({ "ok": true, "version": "0.8.4", "connected": true, "connecting": false, "handoff": true }),
+            "0.8.4"
+        ));
     }
 
     #[test]
