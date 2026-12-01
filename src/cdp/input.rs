@@ -48,6 +48,16 @@ impl InputDispatcher {
             }
             Ok(res)
         };
+        let pre_input_seq = {
+            let mut cap = client.capture.lock().unwrap();
+            if params.rtt_ms > 0.0 || params.quality_preset != "auto" {
+                cap.select_profile(
+                    &params.quality_preset,
+                    (params.rtt_ms > 0.0).then_some(params.rtt_ms),
+                );
+            }
+            cap.frame_seq
+        };
         let mut was_idle_paused = false;
         let mut tab_mutated = false;
         let mut nav_mutated = false;
@@ -537,20 +547,26 @@ impl InputDispatcher {
             let ts = client.tabs.lock().unwrap();
             (ts.active_target_id.clone(), ts.paused)
         };
-        let (wake_tid, wake_q) = {
+        let (wake_tid, wake_q, wake_rtt) = {
             let cap = client.capture.lock().unwrap();
             let need_sc = !is_paused_now
+                && !params.include_frame
                 && (was_idle_paused
                     || (tab_mutated
                         && active_now.is_some()
                         && cap.screencast_target_id != active_now));
             let tid = if need_sc { active_now } else { None };
-            (tid, cap.screencast_quality.clone())
+            let rtt = if params.rtt_ms > 0.0 {
+                params.rtt_ms
+            } else {
+                cap.observed_rtt_ms
+            };
+            (tid, cap.screencast_quality.clone(), rtt)
         };
         if !is_paused_now {
             if let Some(tid) = wake_tid {
                 if !client.tabs.lock().unwrap().has_dialog(&tid) {
-                    let _ = client.ensure_screencast(&tid, &wake_q, 0.0);
+                    let _ = client.ensure_screencast(&tid, &wake_q, wake_rtt);
                 }
             }
         }
@@ -590,11 +606,19 @@ impl InputDispatcher {
             "epoch": epoch,
             "tabsHash": t_hash,
             "seq": seq,
-            "serverMs": t_start.elapsed().as_millis() as u64,
         });
         if tab_mutated || nav_mutated {
             resp["tabs"] = json!(tabs);
         }
+        crate::cdp::capture::piggyback_post_input_frame(
+            client,
+            &mut resp,
+            &params,
+            pre_input_seq,
+            &tabs,
+            tab_mutated || nav_mutated,
+        );
+        resp["serverMs"] = json!(t_start.elapsed().as_millis() as u64);
         Ok(resp)
     }
 
@@ -850,6 +874,7 @@ mod tests {
                 target_id: None,
                 target_epoch: None,
                 events,
+                ..Default::default()
             },
         )
         .unwrap_err();

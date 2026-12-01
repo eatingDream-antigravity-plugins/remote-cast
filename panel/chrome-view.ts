@@ -174,6 +174,7 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
   const qEff = (): QualityMode => net.getEffectiveQuality();
   const qLbl = (): string => { const e = qName(qApp || qEff()); return qMode === K_AU ? T.ap + e : e; };
   const qArgs = (): { qualityPreset: string; rttMs: number } => ({ qualityPreset: qEff(), rttMs: net[K_EW] || 0 });
+  const ksgArgs = (): { knownSettingsGen?: number } => (cfgGen > 0 ? { knownSettingsGen: cfgGen } : {});
   const canCall = (): boolean => !!ready && !!canTools && !destroyed;
   const eRaw = (e: unknown): string => (typeof e === "string" ? e : (e as { message?: string } | null)?.[K_MSG] || String(e || ""));
   const eCode = (d: FramePayload | null | undefined, fb?: string): string | null => (d?.[K_EC] ? `e_${d[K_EC]}` : fb || null);
@@ -185,7 +186,7 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
     const hi: J[] = [];
     const isBg = (n: string): boolean => n === "frame";
     const run = async (n: ChromeLogicalTool, a: Record<string, unknown>): Promise<FramePayload | undefined> => {
-      const g = isBg(n) && net[K_EW] > 120 && num(a.waitMs) > 0 ? { ...a, waitMs: 0 } : a;
+      const g = isBg(n) && (!net.canLongPoll() || hi[K_L] > 0 || inB > 0 || qIn[K_L] > 0) && num(a.waitMs) > 0 ? { ...a, waitMs: 0 } : a;
       const r = await host.callTool(n, g);
       if (r?.superseded) return undefined;
       if (!r?.structuredContent && (r?.isError || r?.ok === false)) { const m = r.text; if (m) throw new Error(m); }
@@ -219,8 +220,8 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
     };
   })();
 
-  const sendIn = (events: InputEventPayload[], targetId?: string, targetEpoch?: number): Promise<FramePayload | undefined> =>
-    rpcSc.call("input", fin(targetEpoch) && targetEpoch! > 0 ? { [K_TID]: targetId, targetEpoch, events } : { [K_TID]: targetId, events });
+  const sendIn = (events: InputEventPayload[], targetId?: string, targetEpoch?: number, extra?: Record<string, unknown>): Promise<FramePayload | undefined> =>
+    rpcSc.call("input", { ...(targetId ? { [K_TID]: targetId } : {}), ...(fin(targetEpoch) && targetEpoch! > 0 ? { targetEpoch } : {}), events, ...extra });
   const dropIn = (): void => { qIn = []; cTm(inT); inT = 0; dropTimers(); };
   const evIn = (action: string, o: Record<string, unknown> = {}, imm = 1, tid = S.aid, tep = S.tep): void => pushIn({ [K_AC]: action, ...o }, imm, tid, tep);
   const kyIn = (key: string, modifiers?: number, imm: number | boolean = 1): void => evIn("key", modifiers ? { key, [K_MOD]: modifiers } : { key }, imm ? 1 : 0);
@@ -726,7 +727,7 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
   };
   const uSt = (): void => {
     bumpFps(0);
-    const rtt = net.lastNetRttMs || net[K_EW], pend = inB + qIn[K_L], dm = vp(), rm = S.cm === "remote", mode = rm ? T.sc : T.mc;
+    const rtt = net[K_EW] || net.lastNetRttMs, pend = inB + qIn[K_L], dm = vp(), rm = S.cm === "remote", mode = rm ? T.sc : T.mc;
     const idle = S.pa || S.id || S.nt, b = S.by, kb = !b ? "0 KB" : b < 1024 ? `${b} B` : `${(b / 1024).toFixed(b < 10240 ? 1 : 0)} KB`;
     if (D.sd) D.sd[K_CNM] = `rd ${S.pa || S.id ? "wn" : S.nt ? "id" : rttBand(rtt)}`;
     tx(D.qm, idle ? (S.pa ? T.pd : S.id ? T.id : T.nt0) : `${rtt ? `${rtt}ms` : "--ms"} · ${qName(qMode)}`);
@@ -780,22 +781,40 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
     const closed = batch.filter((e) => e[K_AC] === "close_tab" && e[K_TID]).map((e) => e[K_TID] as string);
     const needEp = batch.some((e) => PAGE_ACT.has(e[K_AC])), ep = S.ep;
     const sendTid = isTab && batch[K_L] === 1 && batch[0][K_TID] ? batch[0][K_TID] : (bTid ?? undefined);
+    const wantFrame = !qIn[K_L] && !batch.some((e) => e[K_AC] === "pause" || e[K_AC] === "disconnect");
+    const t0 = pNow();
     uSt();
     try {
-      const d = await sendIn(batch, sendTid, needEp ? bTep : undefined);
+      const d = await sendIn(
+        batch,
+        sendTid,
+        needEp ? bTep : undefined,
+        wantFrame ? { includeFrame: true, sinceSeq: S.seq, lastFrameHash: S.fh || undefined, knownTabsHash: S.th || undefined, ...qArgs(), ...ksgArgs() } : undefined
+      );
       if (destroyed) return;
-      synced = 1;
+      const totalMs = rnd(pNow() - t0);
+      synced = 1; lastFetchAt = nowMs();
       if (chkConn(d)) return;
       setPf(d);
       if (d?.staleTarget) { dropIn(); !cErr && setErr(); toast(T.ttc); if (d[K_AT] !== undefined) S.aid = d[K_AT] || null; syncTabList(d); setDlg(d); rstF(); if (!S.pa) askUrg(1); return; }
+      if (wantFrame && d && !d[K_SPI]) { if (net.recordSample({ totalMs, [K_SM]: d[K_SM] || 0, [K_IB]: d.changed ? d[K_IB] || 0 : 0 }).tierChanged) qApp = qEff(); }
+      if (d?.[K_QA]) qApp = d[K_QA];
       d?.[K_RC] ? (!cErr && setErr(), toast(T.tsc)) : (d?.[K_EC] || (d?.[K_ERR] && !isTargetErrorText(d[K_ERR]))) && setPErr(d);
       if (syncPe(d)) syncPauseUi();
+      let paintedPiggy = false;
       if (ep === S.ep) {
         setDlg(d);
         if ((S.nt = isNoTabsPayload(d))) clrNt(d?.[K_TH] || "");
-        else { if (d?.[K_AT] && d[K_AT] !== S.aid) { S.aid = d[K_AT]; rstF(); } syncTabList(d); }
+        else {
+          if (d?.[K_AT] && d[K_AT] !== S.aid) { S.aid = d[K_AT]; rstF(); }
+          syncTabList(d);
+          const paintIt = typeof d?.changed === "boolean" ? applyFramePayloadState(S, d, ep, totalMs) : false;
+          if (!S.nt && d?.page) sUrl(d.page.url || "");
+          if (!S.pa && !S.dlg && paintIt) { paint(d![K_IDU]!); paintedPiggy = true; }
+          else if (S.pa || S.dlg) syncPh();
+        }
       }
-      if (!S.nt && !S.pa) askUrg(0);
+      if (!S.nt && !S.pa) paintedPiggy ? (pB ? (urg |= 1) : sched(net[K_EW] >= 180 ? 60 : 30, 0)) : askUrg(0);
     } catch (err) {
       if (!destroyed) isTE(err) ? recover() : setBErr(err);
     } finally {
@@ -809,14 +828,14 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
   };
   const askUrg = (f = 0): void => { if (!destroyed && S.on && !isSb && !isDisc && (!S.pa || f) && (actv() || f)) pB ? (urg |= f ? 2 : 1) : sched(20, f); };
   const timing = (idleMs: number, inputBusy = 0) => net.computePollTiming({ idleMs, inputBusy: !!inputBusy, screencastIdle: S.id, [K_HD]: hid(), errCount: pErr, settled: S.cr });
-  const nextMs = (idleMs: number, busy = 0): number => (!hid() && S.nt ? M.max(1200, M.min(15000, rnd(net[K_EW] * 3))) : timing(idleMs, busy).nextDelayMs);
+  const nextMs = (idleMs: number, busy = 0): number => (!hid() && S.nt ? M.max(1200, M.min(15000, rnd((net[K_EW] || 400) * 3))) : timing(idleMs, busy).nextDelayMs);
   const reqFrame = (f: number, w: number, keep = 1): Promise<FramePayload | undefined> =>
-    rpcSc.call("frame", { [K_TID]: S.aid || undefined, sinceSeq: !f && keep ? S.seq : 0, lastFrameHash: S.fh || undefined, knownTabsHash: S.th || undefined, ...qArgs(), waitMs: f || net[K_EW] > 120 ? 0 : w, forceRefresh: !!f });
+    rpcSc.call("frame", { [K_TID]: S.aid || undefined, sinceSeq: !f && keep ? S.seq : 0, lastFrameHash: S.fh || undefined, knownTabsHash: S.th || undefined, ...qArgs(), ...ksgArgs(), waitMs: f || !net.canLongPoll() || inB || qIn[K_L] ? 0 : w, forceRefresh: !!f });
   const poll = async (f = 0): Promise<void> => {
     if (destroyed || pB || isDisc || isSb || !canCall() || (!f && (S.pa || !actv()))) { if (f && pB && !isDisc && !isSb) urg |= 2; return; }
     pB = 1; const ep = S.ep, seq = ++pollSeq, t0 = pNow();
     try {
-      const d = await reqFrame(f, hid() ? 0 : S.nt ? 1000 : timing(nowMs() - act).waitMs);
+      const d = await reqFrame(f, hid() ? 0 : S.nt ? (net.canLongPoll() ? 1000 : 0) : timing(nowMs() - act, inB || qIn[K_L]).waitMs);
       if (destroyed || seq !== pollSeq) return;
       lastFetchAt = nowMs(); pErr = d?.[K_ERR] && !d?.[K_RC] ? bumpE(pErr) : 0;
       onPoll(d, rnd(pNow() - t0), ep);
@@ -897,7 +916,7 @@ export function mountChromeView(root: HTMLElement, host: ChromeViewHost): Chrome
   mountDom();
   sView();
   if (S.on) {
-    if (+(boot.rttMs ?? 0) > 0) net.lastNetRttMs = net[K_EW] = +(boot.rttMs ?? 0);
+    if (+(boot.rttMs ?? 0) > 0) net.seedRtt(+(boot.rttMs ?? 0));
     sUrl(S.nt ? "" : S.pg.url || "");
     uTabs(); uSt();
     if (!S.nt && !isSb && !host.useSwr && boot.changed && isSafeImageUrl(boot[K_IDU])) paint(boot[K_IDU]);

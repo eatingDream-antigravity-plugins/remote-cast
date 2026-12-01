@@ -380,8 +380,15 @@ impl SettingsStore {
     }
 
     pub fn snapshot(&self) -> Value {
+        self.snapshot_since(0).unwrap_or_default()
+    }
+
+    pub fn snapshot_since(&self, known_gen: u64) -> Option<Value> {
         self.reload_if_changed();
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if known_gen > 0 && st.gen == known_gen && st.error.is_none() {
+            return None;
+        }
         let mut out = json!({
             "settings": st.settings,
             "settingsPath": self.display_path,
@@ -390,7 +397,7 @@ impl SettingsStore {
         if let Some(ref err) = st.error {
             out["settingsError"] = json!(err);
         }
-        out
+        Some(out)
     }
 
     pub fn update_patch(&self, patch: Value) -> Result<Value, String> {

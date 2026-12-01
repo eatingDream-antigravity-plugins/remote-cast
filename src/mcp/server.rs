@@ -637,7 +637,9 @@ impl SwrBootCache {
                 if sc["changed"] == true {
                     let img = sc["imageDataUrl"].as_str().unwrap_or("");
                     if !img.is_empty() && img.len() <= BOOT_SNAPSHOT_MAX_DATA_URL_CHARS {
-                        *image = Arc::from(img);
+                        if snap["frameHash"] != sc["frameHash"] || image.is_empty() {
+                            *image = Arc::from(img);
+                        }
                         for key in ["imageBytes", "seq", "frameHash"] {
                             snap[key] = sc[key].clone();
                         }

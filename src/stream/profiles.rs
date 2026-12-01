@@ -19,9 +19,9 @@ pub struct QualityProfile {
 
 pub const PROFILE_ULTRA: QualityProfile = QualityProfile {
     name: "ultra",
-    quality: 48,
-    max_width: 1024,
-    max_height: 640,
+    quality: 40,
+    max_width: 896,
+    max_height: 560,
     every_nth_frame: 4,
 };
 
@@ -71,6 +71,31 @@ pub fn resolve_profile(preset: &str, rtt_ms: f64) -> &'static QualityProfile {
         &PROFILE_MEDIUM
     } else {
         &PROFILE_HIGH
+    }
+}
+
+/// Scales capture parameters for high-RTT WAN relays while preserving explicit `"high"` overrides
+/// and `QualityProfile::name` tier reporting.
+pub fn effective_capture_profile(profile: &'static QualityProfile, rtt_ms: f64) -> QualityProfile {
+    if profile.name == "high" || !rtt_ms.is_finite() || rtt_ms <= 260.0 {
+        return *profile;
+    }
+    if rtt_ms > 350.0 {
+        QualityProfile {
+            name: profile.name,
+            quality: profile.quality.min(40),
+            max_width: profile.max_width.min(896),
+            max_height: profile.max_height.min(560),
+            every_nth_frame: profile.every_nth_frame.max(4),
+        }
+    } else {
+        QualityProfile {
+            name: profile.name,
+            quality: profile.quality.min(46),
+            max_width: profile.max_width.min(960),
+            max_height: profile.max_height.min(600),
+            every_nth_frame: profile.every_nth_frame.max(3),
+        }
     }
 }
 
@@ -161,7 +186,7 @@ mod tests {
     #[test]
     fn preserves_legible_motion_profiles() {
         for (preset, expected) in [
-            ("ultra", (48, 1024, 640, 4)),
+            ("ultra", (40, 896, 560, 4)),
             ("low", (58, 1152, 720, 3)),
             ("medium", (70, 1280, 800, 2)),
             ("high", (84, 1440, 920, 1)),
@@ -172,6 +197,28 @@ mod tests {
                 expected
             );
         }
+        let wan_mid = effective_capture_profile(&PROFILE_MEDIUM, 300.0);
+        assert_eq!(
+            (
+                wan_mid.name,
+                wan_mid.quality,
+                wan_mid.max_width,
+                wan_mid.max_height
+            ),
+            ("medium", 46, 960, 600)
+        );
+        let wan_slow = effective_capture_profile(&PROFILE_LOW, 420.0);
+        assert_eq!(
+            (
+                wan_slow.name,
+                wan_slow.quality,
+                wan_slow.max_width,
+                wan_slow.max_height
+            ),
+            ("low", 40, 896, 560)
+        );
+        let explicit_high = effective_capture_profile(&PROFILE_HIGH, 420.0);
+        assert_eq!((explicit_high.quality, explicit_high.max_width), (84, 1440));
     }
 
     #[test]
@@ -193,7 +240,7 @@ mod tests {
     fn adaptive_profiles_and_stale_frame_filtering() {
         assert_eq!(resolve_profile("auto", 900.0).name, "ultra");
         assert_eq!(resolve_profile("auto", 900.0).every_nth_frame, 4);
-        assert_eq!(resolve_profile("auto", 900.0).max_width, 1024);
+        assert_eq!(resolve_profile("auto", 900.0).max_width, 896);
         assert_eq!(resolve_profile("auto", 420.0).name, "low");
         assert_eq!(resolve_profile("auto", 420.0).every_nth_frame, 3);
         assert_eq!(resolve_profile("auto", 220.0).name, "medium");

@@ -116,14 +116,43 @@ fn default_wait_ms() -> u64 {
     350
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InputBatchParams {
+    #[serde(default)]
     pub target_id: Option<String>,
-    #[serde(rename = "targetEpoch")]
+    #[serde(default, rename = "targetEpoch")]
     pub target_epoch: Option<u64>,
     #[serde(default)]
     pub events: Vec<InputEvent>,
+    #[serde(default)]
+    pub include_frame: bool,
+    #[serde(default)]
+    pub since_seq: u64,
+    #[serde(default)]
+    pub last_frame_hash: String,
+    #[serde(default)]
+    pub known_tabs_hash: String,
+    #[serde(default = "default_quality_preset")]
+    pub quality_preset: String,
+    #[serde(default)]
+    pub rtt_ms: f64,
+}
+
+impl Default for InputBatchParams {
+    fn default() -> Self {
+        Self {
+            target_id: None,
+            target_epoch: None,
+            events: Vec::new(),
+            include_frame: false,
+            since_seq: 0,
+            last_frame_hash: String::new(),
+            known_tabs_hash: String::new(),
+            quality_preset: default_quality_preset(),
+            rtt_ms: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -2155,6 +2184,7 @@ pub mod tests {
                     y: Some(120.0),
                     ..Default::default()
                 }],
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(in0["connected"], false);
@@ -2246,6 +2276,7 @@ pub mod tests {
                     prompt_text: Some("123456".into()),
                     ..Default::default()
                 }],
+                ..Default::default()
             })
             .unwrap();
         assert!(res["dialog"].is_null());
@@ -2306,6 +2337,7 @@ pub mod tests {
                     delta_y: Some(120.0),
                     ..Default::default()
                 }],
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(wake["screencastPausedIdle"], false);
@@ -2486,6 +2518,7 @@ pub mod tests {
                         ..Default::default()
                     },
                 ],
+                ..Default::default()
             })
             .unwrap();
 
@@ -2586,6 +2619,7 @@ pub mod tests {
                     target_id: Some("t2".into()),
                     ..Default::default()
                 }],
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(r_active["connected"], true);
@@ -2693,6 +2727,7 @@ pub mod tests {
                     click_count: Some(1),
                     ..Default::default()
                 }],
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(inp["ok"], false);
@@ -2926,7 +2961,15 @@ pub mod tests {
             .collect();
         assert_eq!(shots.len(), 2);
         for shot in shots {
-            assert_eq!(shot["params"], json!({ "format": "webp", "quality": 86 }));
+            assert_eq!(
+                shot["params"],
+                json!({
+                    "format": "webp",
+                    "quality": 86,
+                    "fromSurface": true,
+                    "clip": { "x": 0, "y": 0, "width": 1280, "height": 800, "scale": 1.0 }
+                })
+            );
         }
     }
 
@@ -3150,6 +3193,7 @@ pub mod tests {
                     target_id: Some("t2".into()),
                     ..Default::default()
                 }],
+                ..Default::default()
             })
             .unwrap();
         let seq_before = client.capture.lock().unwrap().frame_seq;
@@ -3271,6 +3315,7 @@ pub mod tests {
                     action: "pause".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(res["connected"], true);
@@ -3484,6 +3529,7 @@ pub mod tests {
                     y: Some(50.0),
                     ..Default::default()
                 }],
+                ..Default::default()
             })
             .unwrap();
         client.rewind_capture_idle(Duration::from_secs(15));
@@ -3580,6 +3626,7 @@ pub mod tests {
                     y: Some(40.0),
                     ..Default::default()
                 }],
+                ..Default::default()
             })
             .unwrap();
 
@@ -3637,6 +3684,7 @@ pub mod tests {
                             url: Some(bad_url.into()),
                             ..Default::default()
                         }],
+                        ..Default::default()
                     })
                     .unwrap_err();
                 assert!(!err.message.contains("passwd"));
@@ -3659,6 +3707,198 @@ pub mod tests {
                 .any(|m| m["method"] == "Page.navigate" || m["method"] == "Target.createTarget"),
             "rejected URLs must never reach Page.navigate or Target.createTarget: {sent:?}"
         );
+        client.dispose();
+    }
+
+    #[test]
+    fn wan_1hz_clock_gates_retina_crisp_bombs_caches_chrome_viewport_and_piggybacks_input_frame() {
+        let (client, holder) = make_mock_client(vec![
+            tab("t-ntp", "New Tab", "chrome://newtab/"),
+            tab("t-app", "App", "https://app.test"),
+        ]);
+        let mock = Arc::clone(holder.lock().unwrap().as_ref().unwrap());
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.fail_screencast_for.insert("t-ntp".into());
+            st.fail_eval_for.insert("t-ntp".into());
+            st.layout_metrics_vp = Some((1440, 900));
+        }
+
+        // 1. Restricted chrome://newtab at 300ms WAN skips Runtime.evaluate, caches Page.getLayoutMetrics,
+        //    and clips fallback JPEG down to compact WAN bounds (<= 960x600, q <= 46).
+        let f1 = client
+            .poll_frame(PollFrameParams {
+                target_id: Some("t-ntp".into()),
+                quality_preset: "medium".into(),
+                rtt_ms: 300.0,
+                wait_ms: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(f1["changed"], true);
+        assert_eq!(f1["format"], "jpeg");
+        assert_eq!(f1["page"]["viewportWidth"], 1440);
+        assert_eq!(f1["page"]["viewportHeight"], 900);
+
+        client.capture.lock().unwrap().last_fallback_shot_at =
+            Some(Instant::now() - Duration::from_millis(350));
+        let f2 = client
+            .poll_frame(PollFrameParams {
+                target_id: Some("t-ntp".into()),
+                since_seq: f1["seq"].as_u64().unwrap(),
+                last_frame_hash: f1["frameHash"].as_str().unwrap().into(),
+                quality_preset: "medium".into(),
+                rtt_ms: 300.0,
+                wait_ms: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(f2["changed"], true);
+        assert_eq!(
+            f2["crisp"], false,
+            "1Hz WAN updates must not fire 380ms crisp WebP bombs"
+        );
+
+        {
+            let sent = mock.state.lock().unwrap().sent.clone();
+            assert_eq!(
+                sent.iter()
+                    .filter(|m| m["method"] == "Runtime.evaluate")
+                    .count(),
+                0,
+                "chrome:// URLs must skip guaranteed-to-fail Runtime.evaluate"
+            );
+            assert_eq!(
+                sent.iter()
+                    .filter(|m| m["method"] == "Page.getLayoutMetrics")
+                    .count(),
+                1,
+                "cached viewport must reuse layout metrics across rapid fallback frames"
+            );
+            let shots: Vec<_> = sent
+                .iter()
+                .filter(|m| m["method"] == "Page.captureScreenshot")
+                .collect();
+            assert_eq!(shots.len(), 2);
+            for s in &shots {
+                assert_eq!(s["params"]["format"], "jpeg");
+                assert!(s["params"]["quality"].as_u64().unwrap() <= 46);
+                assert!(s["params"]["clip"]["scale"].as_f64().unwrap() <= 0.67);
+            }
+        }
+
+        // 2. Switch to https://app.test with include_frame: true -> 1-RTT piggyback frame delivery!
+        mock.state.lock().unwrap().auto_screencast_b64 = Some(base64_encode(b"app-initial"));
+        let sw = client
+            .dispatch_input_batch(InputBatchParams {
+                include_frame: true,
+                quality_preset: "low".into(),
+                rtt_ms: 280.0,
+                events: vec![InputEvent {
+                    action: "switch_tab".into(),
+                    target_id: Some("t-app".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(sw["ok"], true);
+        assert_eq!(sw["activeTargetId"], "t-app");
+        assert_eq!(sw["changed"], true);
+        assert!(sw["imageDataUrl"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,"));
+
+        // Push post-click frame shortly after input starts -> piggyback waits <= 45ms and captures it in 1 call!
+        let sid = client.tabs.lock().unwrap().session_for("t-app").unwrap();
+        let mock_push = Arc::clone(&mock);
+        let sid_push = sid.clone();
+        let pusher = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(12));
+            mock_push.push_event(
+                "Page.screencastFrame",
+                json!({
+                    "data": base64_encode(b"after-click-pixels"),
+                    "metadata": { "deviceWidth": 1440, "deviceHeight": 900 },
+                    "sessionId": 9,
+                }),
+                Some(&sid_push),
+            );
+        });
+        let clicked = client
+            .dispatch_input_batch(InputBatchParams {
+                target_id: Some("t-app".into()),
+                target_epoch: Some(client.tab_epoch()),
+                include_frame: true,
+                since_seq: sw["seq"].as_u64().unwrap(),
+                last_frame_hash: sw["frameHash"].as_str().unwrap().into(),
+                quality_preset: "low".into(),
+                rtt_ms: 280.0,
+                events: vec![InputEvent {
+                    action: "click".into(),
+                    x: Some(120.0),
+                    y: Some(80.0),
+                    button: Some("left".into()),
+                    click_count: Some(1),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        pusher.join().unwrap();
+        assert_eq!(clicked["ok"], true);
+        assert_eq!(clicked["changed"], true);
+        assert_eq!(
+            clicked["imageDataUrl"],
+            format!(
+                "data:image/jpeg;base64,{}",
+                base64_encode(b"after-click-pixels")
+            )
+        );
+
+        // Even 500ms after click at 280ms WAN RTT, settle deadline is 2500ms (no webp shot fired!)
+        thread::sleep(Duration::from_millis(420));
+        let post_500 = client
+            .poll_frame(PollFrameParams {
+                target_id: Some("t-app".into()),
+                since_seq: clicked["seq"].as_u64().unwrap(),
+                last_frame_hash: clicked["frameHash"].as_str().unwrap().into(),
+                quality_preset: "low".into(),
+                rtt_ms: 280.0,
+                wait_ms: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(post_500["crisp"], false);
+        assert_eq!(post_500["unchanged"], true);
+        assert!(
+            !mock
+                .state
+                .lock()
+                .unwrap()
+                .sent
+                .iter()
+                .any(|m| m["method"] == "Page.captureScreenshot" && m["params"]["format"] == "webp"),
+            "WAN session must not fire crisp WebP at 380ms settle delay"
+        );
+
+        // Ultra preset disables auto-crisp settle completely
+        let _ = client
+            .poll_frame(PollFrameParams {
+                target_id: Some("t-app".into()),
+                quality_preset: "ultra".into(),
+                rtt_ms: 900.0,
+                wait_ms: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(client
+            .capture
+            .lock()
+            .unwrap()
+            .settle_deadline("t-app")
+            .is_none());
         client.dispose();
     }
 }
