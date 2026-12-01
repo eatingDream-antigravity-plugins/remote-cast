@@ -3,6 +3,19 @@
 All notable changes to this project are documented here.
 The project uses [Semantic Versioning](https://semver.org/) and updates this file automatically via [Release Please](https://github.com/googleapis/release-please) from Conventional Commits.
 
+## [0.9.0](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.8.2...v0.9.0) (2026-12-01)
+
+
+### Features
+
+* **relay:** add SCM_RIGHTS FD transfer and export/adopt session handoff RPCs ([#75](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/75)) ([3c828a3](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/3c828a3e87eb713c1114acf985468c40f242946b))
+* **relay:** live-handoff active Chrome sessions across relay version upgrades ([#76](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/76)) ([32e5d91](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/32e5d91e5dcac3c63bfb58658fa199bab4972535))
+
+
+### Bug Fixes
+
+* **connect:** allow instant cancellation during Chrome auth and preserve shared relay socket ([#73](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/73)) ([890a19c](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/890a19cb6f0c627923883347b8ef1e00c11550c0))
+
 ## [0.8.2](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.8.1...v0.8.2) (2026-12-01)
 
 
