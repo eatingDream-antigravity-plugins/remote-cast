@@ -13,12 +13,13 @@ use crate::cdp::targets::{self, TabStateStore};
 use crate::config::Config;
 use crate::i18n::{chrome_not_found_error, current_lang};
 use crate::settings::{SettingsStore, DEFAULT_NEW_TAB_URL};
-use crate::stream::dedup::{hash_tabs, is_target_gone_error};
+use crate::stream::dedup::{base64_decode, base64_encode, hash_tabs, is_target_gone_error};
 use crate::stream::profiles::{QualityProfile, TabInfo};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -198,6 +199,12 @@ pub struct InputEvent {
 struct PendingCall {
     tx: mpsc::Sender<Result<Value, CdpError>>,
     method: String,
+}
+
+pub struct ExportedSession {
+    pub stream: TcpStream,
+    pub meta: Value,
+    pub revoke_gen: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -990,6 +997,251 @@ impl CdpClient {
         if let Some(t) = old_transport {
             t.close();
         }
+    }
+
+    pub fn was_revoked_since(&self, revoke_gen: u64) -> bool {
+        self.revoke_gen.load(Ordering::SeqCst) != revoke_gen
+    }
+
+    /// Quiesces the active Chrome WebSocket at an RFC 6455 message boundary and exports
+    /// its raw TCP stream + session state for zero-reauthorization live relay handoff.
+    pub fn export_session(self: &Arc<Self>) -> Result<ExportedSession, String> {
+        if self.disposed.load(Ordering::SeqCst) {
+            return Err("Relay is shutting down".into());
+        }
+        let revoke_gen = self.revoke_gen.load(Ordering::SeqCst);
+        let _connect_guard = self
+            .connect_lock
+            .try_lock()
+            .map_err(|_| "Relay is busy connecting".to_string())?;
+        if !self.is_connected() || self.is_connecting() {
+            return Err("No active Chrome session to export".into());
+        }
+        let (transport, generation) = {
+            let tr = self.transport_state.lock().unwrap();
+            if tr.connecting || !tr.is_open() {
+                return Err("No active Chrome session to export".into());
+            }
+            let Some(t) = tr.transport.as_ref() else {
+                return Err("No active Chrome session to export".into());
+            };
+            (Arc::clone(t), tr.connect_generation)
+        };
+        // Stop any active screencast so Chrome stops pushing frames during the handoff window.
+        self.stop_screencast();
+
+        let Some((stream, residual)) = transport.take_handoff() else {
+            return Err("Active transport does not support live handoff".into());
+        };
+
+        let (mode, endpoint, connected_port) = {
+            let mut tr = self.transport_state.lock().unwrap();
+            if tr.connect_generation != generation {
+                return Err("Chrome session changed during handoff".into());
+            }
+            tr.connect_generation += 1;
+            tr.connecting = false;
+            let _ = tr.transport.take();
+            let mode = tr.connection_mode.take();
+            let endpoint = tr.endpoint.take();
+            let port = tr.connected_port.take();
+            (mode, endpoint, port)
+        };
+
+        let Some(endpoint) = endpoint else {
+            return Err("Missing endpoint metadata for handoff".into());
+        };
+        let mode_str = match mode.unwrap_or(ConnectionMode::Personal) {
+            ConnectionMode::Personal => "personal",
+            ConnectionMode::Remote => "remote",
+        };
+        let (paused, pause_epoch, tab_epoch, active_target_id, sessions, focused_session) = {
+            let mut ts = self.tabs.lock().unwrap();
+            let out = (
+                ts.paused,
+                ts.pause_epoch,
+                ts.tab_epoch,
+                ts.active_target_id.clone(),
+                ts.sessions.clone(),
+                ts.focused_session.clone(),
+            );
+            ts.reset_on_disconnect(false);
+            out
+        };
+        let frame_seq = {
+            let mut cap = self.capture.lock().unwrap();
+            let seq = cap.frame_seq;
+            cap.reset_on_disconnect();
+            seq
+        };
+        self.fail_all_pending("Chrome CDP session handed off to upgraded relay");
+        self.notify_frame_waiters();
+
+        let next_id = self.next_id.load(Ordering::SeqCst);
+        let meta = json!({
+            "connectionMode": mode_str,
+            "endpoint": endpoint,
+            "connectedPort": connected_port,
+            "paused": paused,
+            "pauseEpoch": pause_epoch,
+            "tabEpoch": tab_epoch,
+            "activeTargetId": active_target_id,
+            "frameSeq": frame_seq,
+            "nextId": next_id,
+            "residualBase64": base64_encode(&residual),
+            "sessions": sessions,
+            "focusedSession": focused_session,
+        });
+        Ok(ExportedSession {
+            stream,
+            meta,
+            revoke_gen,
+        })
+    }
+
+    /// Adopts a live loopback Chrome WebSocket TCP stream handed off from a previous relay
+    /// version without reopening the WebSocket or re-triggering Chrome's Allow dialog.
+    pub fn adopt_session(self: &Arc<Self>, stream: TcpStream, meta: Value) -> Result<(), String> {
+        if self.disposed.load(Ordering::SeqCst) {
+            return Err("Relay is shutting down".into());
+        }
+        let endpoint = meta
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .ok_or("Missing endpoint in handoff metadata")?
+            .to_string();
+        let (_, validated_port, _) = validate_loopback_ws_url(&endpoint)?;
+        let peer = stream
+            .peer_addr()
+            .map_err(|e| format!("Invalid handed-off TCP socket: {e}"))?;
+        if peer.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            && peer.ip() != std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        {
+            return Err("Refusing non-loopback handed-off socket".into());
+        }
+        let mode = match meta.get("connectionMode").and_then(Value::as_str) {
+            Some("remote") => ConnectionMode::Remote,
+            Some("personal") | None => ConnectionMode::Personal,
+            Some(_) => return Err("Invalid connectionMode in handoff metadata".into()),
+        };
+        let residual_b64 = meta
+            .get("residualBase64")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if residual_b64.len() > 256 * 1024 {
+            return Err("Handoff residual buffer exceeded limit".into());
+        }
+        let residual = base64_decode(residual_b64)?;
+        let connected_port = meta
+            .get("connectedPort")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .or(Some(validated_port));
+        let paused = meta.get("paused").and_then(Value::as_bool).unwrap_or(false);
+        let pause_epoch = meta.get("pauseEpoch").and_then(Value::as_u64).unwrap_or(0);
+        let tab_epoch = meta
+            .get("tabEpoch")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        let frame_seq = meta.get("frameSeq").and_then(Value::as_u64).unwrap_or(0);
+        let active_target_id = meta
+            .get("activeTargetId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let focused_session = meta
+            .get("focusedSession")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let next_id = meta.get("nextId").and_then(Value::as_u64).unwrap_or(1);
+
+        let _connect_guard = self
+            .connect_lock
+            .try_lock()
+            .map_err(|_| "Relay is busy connecting".to_string())?;
+        let generation = {
+            let mut tr = self.transport_state.lock().unwrap();
+            if tr.is_open() || tr.connecting {
+                return Err("Relay already has an active session".into());
+            }
+            tr.connect_generation += 1;
+            tr.connect_generation
+        };
+
+        // Restore session metadata BEFORE starting the WebSocket reader so incoming CDP events
+        // cannot race with or be wiped by `tabs.reset_on_disconnect`.
+        self.next_id
+            .fetch_max(next_id.saturating_add(64), Ordering::SeqCst);
+        {
+            let mut ts = self.tabs.lock().unwrap();
+            ts.reset_on_disconnect(false);
+            ts.paused = paused;
+            ts.pause_epoch = pause_epoch;
+            ts.tab_epoch = tab_epoch;
+            ts.active_target_id = active_target_id;
+            if let Some(map) = meta.get("sessions").and_then(Value::as_object) {
+                for (tid, sid) in map.iter().take(256) {
+                    if let Some(sid_str) = sid.as_str().filter(|s| !s.is_empty()) {
+                        if targets::is_valid_target_id(tid) {
+                            ts.record_attach(tid, sid_str);
+                        }
+                    }
+                }
+            }
+            ts.focused_session = focused_session.filter(|sid| ts.target_for_session(sid).is_some());
+        }
+        {
+            let mut cap = self.capture.lock().unwrap();
+            cap.reset_on_disconnect();
+            cap.frame_seq = cap.frame_seq.max(frame_seq);
+            cap.notify_activity();
+        }
+
+        let weak = Arc::downgrade(self);
+        let on_event = Arc::new(move |ev: TransportEvent| {
+            let Some(client) = weak.upgrade() else { return };
+            match ev {
+                TransportEvent::Text(raw) => client.handle_incoming_message(generation, &raw),
+                TransportEvent::Closed => client.handle_transport_closed(generation),
+            }
+        });
+        let transport: Arc<dyn CdpTransport> = {
+            let mut tr = self.transport_state.lock().unwrap();
+            if tr.connect_generation != generation || self.disposed.load(Ordering::SeqCst) {
+                return Err("Relay state changed during adopt".into());
+            }
+            let transport: Arc<dyn CdpTransport> =
+                WsTransport::from_adopted(stream, residual, on_event)?;
+            tr.transport = Some(Arc::clone(&transport));
+            tr.connection_mode = Some(mode);
+            tr.endpoint = Some(endpoint);
+            tr.connected_port = connected_port;
+            tr.last_keepalive_at = Instant::now();
+            if mode == ConnectionMode::Remote {
+                if let Some(port) = connected_port {
+                    self.last_remote_port.store(port, Ordering::Relaxed);
+                    self.fallback_port_ready.store(port, Ordering::Relaxed);
+                }
+            }
+            transport
+        };
+
+        let disc_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let disc_payload = json!({
+            "id": disc_id,
+            "method": "Target.setDiscoverTargets",
+            "params": { "discover": true },
+        })
+        .to_string();
+        if let Err(err) = transport.send_text(&disc_payload) {
+            self.disconnect();
+            return Err(format!("Adopted Chrome WebSocket write failed: {err}"));
+        }
+        self.notify_frame_waiters();
+        Ok(())
     }
 
     fn reset_connection_state(&self, had_transport: bool) {

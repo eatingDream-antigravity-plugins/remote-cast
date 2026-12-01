@@ -71,6 +71,55 @@ pub fn base64_encode(input: &[u8]) -> String {
     encode_b64_with(input, B64_STD, true)
 }
 
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err("Invalid base64 length".into());
+    }
+    let decode_byte = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let (chunks, _) = bytes.as_chunks::<4>();
+    let chunk_count = chunks.len();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunk_count;
+        let a = decode_byte(chunk[0]).ok_or("Invalid base64 character")?;
+        let b = decode_byte(chunk[1]).ok_or("Invalid base64 character")?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("Invalid base64 padding".into());
+            }
+            out.push((a << 2) | (b >> 4));
+        } else {
+            let c = decode_byte(chunk[2]).ok_or("Invalid base64 character")?;
+            if chunk[3] == b'=' {
+                if !is_last {
+                    return Err("Invalid base64 padding".into());
+                }
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+            } else {
+                let d = decode_byte(chunk[3]).ok_or("Invalid base64 character")?;
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn base64url_no_pad(input: &[u8]) -> String {
     encode_b64_with(input, B64_URL, false)
 }
@@ -481,5 +530,23 @@ mod tests {
                 "expected {blocked:?} to be rejected without Google Search egress"
             );
         }
+    }
+
+    #[test]
+    fn base64_decode_round_trips_and_rejects_invalid_inputs() {
+        for sample in [
+            b"".as_slice(),
+            b"a",
+            b"ab",
+            b"abc",
+            b"hello world!",
+            &[0, 255, 128, 1],
+        ] {
+            let enc = base64_encode(sample);
+            assert_eq!(base64_decode(&enc).unwrap(), sample);
+        }
+        assert!(base64_decode("abc").is_err());
+        assert!(base64_decode("ab=c").is_err());
+        assert!(base64_decode("ab!d").is_err());
     }
 }
