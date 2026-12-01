@@ -28,7 +28,7 @@ impl WakePipe {
             // SAFETY: pipe2 succeeded and returned two newly allocated file descriptors.
             let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
             let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-            return Ok(Self { read_fd, write_fd });
+            Ok(Self { read_fd, write_fd })
         }
         #[cfg(not(target_os = "linux"))]
         {
