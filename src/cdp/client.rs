@@ -204,6 +204,7 @@ struct PendingCall {
 pub struct ExportedSession {
     pub stream: TcpStream,
     pub meta: Value,
+    pub revoke_gen: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -998,12 +999,17 @@ impl CdpClient {
         }
     }
 
+    pub fn was_revoked_since(&self, revoke_gen: u64) -> bool {
+        self.revoke_gen.load(Ordering::SeqCst) != revoke_gen
+    }
+
     /// Quiesces the active Chrome WebSocket at an RFC 6455 message boundary and exports
     /// its raw TCP stream + session state for zero-reauthorization live relay handoff.
     pub fn export_session(self: &Arc<Self>) -> Result<ExportedSession, String> {
         if self.disposed.load(Ordering::SeqCst) {
             return Err("Relay is shutting down".into());
         }
+        let revoke_gen = self.revoke_gen.load(Ordering::SeqCst);
         let _connect_guard = self
             .connect_lock
             .try_lock()
@@ -1086,7 +1092,11 @@ impl CdpClient {
             "sessions": sessions,
             "focusedSession": focused_session,
         });
-        Ok(ExportedSession { stream, meta })
+        Ok(ExportedSession {
+            stream,
+            meta,
+            revoke_gen,
+        })
     }
 
     /// Adopts a live loopback Chrome WebSocket TCP stream handed off from a previous relay
@@ -1104,7 +1114,9 @@ impl CdpClient {
         let peer = stream
             .peer_addr()
             .map_err(|e| format!("Invalid handed-off TCP socket: {e}"))?;
-        if !peer.ip().is_loopback() {
+        if peer.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            && peer.ip() != std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        {
             return Err("Refusing non-loopback handed-off socket".into());
         }
         let mode = match meta.get("connectionMode").and_then(Value::as_str) {
@@ -1196,16 +1208,13 @@ impl CdpClient {
                 TransportEvent::Closed => client.handle_transport_closed(generation),
             }
         });
-        let transport: Arc<dyn CdpTransport> =
-            WsTransport::from_adopted(stream, residual, on_event)?;
-
-        {
+        let transport: Arc<dyn CdpTransport> = {
             let mut tr = self.transport_state.lock().unwrap();
             if tr.connect_generation != generation || self.disposed.load(Ordering::SeqCst) {
-                drop(tr);
-                transport.close();
                 return Err("Relay state changed during adopt".into());
             }
+            let transport: Arc<dyn CdpTransport> =
+                WsTransport::from_adopted(stream, residual, on_event)?;
             tr.transport = Some(Arc::clone(&transport));
             tr.connection_mode = Some(mode);
             tr.endpoint = Some(endpoint);
@@ -1217,14 +1226,20 @@ impl CdpClient {
                     self.fallback_port_ready.store(port, Ordering::Relaxed);
                 }
             }
-        }
+            transport
+        };
 
-        self.send_on_transport(
-            transport.as_ref(),
-            "Target.setDiscoverTargets",
-            json!({ "discover": true }),
-            None,
-        );
+        let disc_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let disc_payload = json!({
+            "id": disc_id,
+            "method": "Target.setDiscoverTargets",
+            "params": { "discover": true },
+        })
+        .to_string();
+        if let Err(err) = transport.send_text(&disc_payload) {
+            self.disconnect();
+            return Err(format!("Adopted Chrome WebSocket write failed: {err}"));
+        }
         self.notify_frame_waiters();
         Ok(())
     }

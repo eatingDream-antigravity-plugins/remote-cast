@@ -412,9 +412,12 @@ impl CdpTransport for WsTransport {
             HandoffState::Taken(stream, residual) => {
                 *guard = HandoffState::Closed;
                 drop(guard);
-                // Serialize with any in-flight send_text and prevent future writes on this transport.
+                // Serialize with any in-flight send_text and reject handoff if a write already failed.
                 let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-                self.open.store(false, Ordering::SeqCst);
+                if !self.open.swap(false, Ordering::SeqCst) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return None;
+                }
                 Some((stream, residual))
             }
             HandoffState::Closed => {

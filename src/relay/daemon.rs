@@ -467,9 +467,11 @@ fn handle_client_conn(
                         if let Some(thread) = &accept_thread {
                             thread.unpark();
                         }
-                    } else {
+                    } else if !cdp.was_revoked_since(exported.revoke_gen) {
                         // Roll back into this relay so Chrome authorization is never dropped.
                         let _ = cdp.adopt_session(exported.stream, exported.meta);
+                    } else {
+                        drop(exported.stream);
                     }
                     break;
                 }
