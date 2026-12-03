@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The project uses [Semantic Versioning](https://semver.org/) and updates this file automatically via [Release Please](https://github.com/googleapis/release-please) from Conventional Commits.
 
+## [0.9.2](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.9.1...v0.9.2) (2026-12-03)
+
+
+### Code Refactoring
+
+* zero-copy screencast pipeline, modular relay/panel, and invariant suite ([#79](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/79)) ([fb33e74](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/fb33e743c4b968ad1135f3e2e9ffd224d40ea512))
+
 ## [0.9.1](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.9.0...v0.9.1) (2026-12-03)
 
 
