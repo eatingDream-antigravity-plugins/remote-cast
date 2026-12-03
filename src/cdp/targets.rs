@@ -13,7 +13,7 @@ pub const CLOSED_TARGET_TTL: Duration = Duration::from_secs(5);
 const TAB_CACHE_TTL: Duration = Duration::from_millis(2500);
 pub const POPUP_TRIGGER_WINDOW: Duration = Duration::from_millis(2500);
 
-pub(crate) fn is_valid_target_id(id: &str) -> bool {
+pub fn is_valid_target_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
         && id
             .bytes()
@@ -439,6 +439,12 @@ impl TabStateStore {
             self.set_active_target(&target, false);
         }
         Ok(Some(target))
+    }
+}
+
+impl Default for TabStateStore {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

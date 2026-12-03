@@ -1,669 +1,66 @@
-use crate::cdp::client::BOOT_SNAPSHOT_MAX_DATA_URL_CHARS;
 use crate::config::{Config, APP_VERSION};
+use crate::kit::html_boot::HtmlLoader;
 use crate::local_io::{read_bounded_line, socket_parent};
+#[cfg(not(test))]
+use crate::mcp::swr::KEEP_FRESH_INTERVAL;
+use crate::mcp::swr::{clear_boot_frame, now_epoch_ms, BootSnapshot};
+pub use crate::mcp::swr::{stage_status_from_snapshot, SwrBootCache};
 #[cfg(test)]
 use crate::mcp::tools::dispatch_tool_with_cache;
 use crate::mcp::tools::{
-    attach_settings_snapshot, dispatch_tool_with_context, redact_relay_payload, tool_definitions,
-    APP_MIME, STAGE_URI,
+    attach_settings_snapshot, dispatch_tool_reply, is_app_only_tool, tool_definitions,
+    McpToolReply, APP_MIME, STAGE_URI,
 };
 use crate::relay::ipc::{RelayBackend, RelayClient};
 use crate::settings::SettingsStore;
-use serde::Serialize;
+use crate::stream::dedup::is_safe_base64_data_url;
 use serde_json::{json, Value};
-use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Duration;
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18"];
 const APPS_EXTENSION: &str = "io.modelcontextprotocol/ui";
 const MAX_CONCURRENT_REQUESTS: usize = 16;
-const MAX_MCP_REQUEST_BYTES: usize = 1024 * 1024;
-const SWR_FRESH_TTL: Duration = Duration::from_millis(500);
-const SWR_MAX_STALE_TTL: Duration = Duration::from_millis(2500);
-#[cfg(not(test))]
-const KEEP_FRESH_INTERVAL: Duration = Duration::from_secs(15);
-const HTML_STAT_TTL: Duration = Duration::from_millis(500);
+pub const MAX_MCP_REQUEST_BYTES: usize = 1024 * 1024;
 const BOOT_MARKER: &str = "/*__CHROME_STREAM_BOOT__*/";
 
-#[derive(Default)]
-struct HtmlCache {
-    path: PathBuf,
-    mtime: Option<SystemTime>,
-    size: u64,
-    checked_at: Option<Instant>,
-    prefix: String,
-    suffix: String,
-    has_marker: bool,
+pub enum McpReply {
+    Value(Value),
+    ToolWithImage {
+        id: Value,
+        body: Value,
+        image_data_url: Arc<str>,
+    },
 }
 
-impl HtmlCache {
-    fn ensure_loaded(&mut self, path: &Path) -> Result<(), String> {
-        if self.path == path && !self.prefix.is_empty() {
-            if let Some(ts) = self.checked_at {
-                if ts.elapsed() < HTML_STAT_TTL {
-                    return Ok(());
+impl McpReply {
+    pub fn into_value(self) -> Value {
+        match self {
+            Self::Value(v) => v,
+            Self::ToolWithImage {
+                id,
+                body,
+                image_data_url,
+            } => {
+                let res = McpToolReply {
+                    body,
+                    image_data_url: Some(image_data_url),
                 }
+                .into_value();
+                json!({ "jsonrpc": "2.0", "id": id, "result": res })
             }
         }
-        let meta = fs::metadata(path).map_err(|e| format!("Failed reading panel HTML: {e}"))?;
-        let mtime = meta.modified().ok();
-        let size = meta.len();
-        self.checked_at = Some(Instant::now());
-        if self.path == path && self.mtime == mtime && self.size == size && !self.prefix.is_empty()
-        {
-            return Ok(());
-        }
-        let text =
-            fs::read_to_string(path).map_err(|e| format!("Failed reading panel HTML: {e}"))?;
-        self.path = path.to_path_buf();
-        self.mtime = mtime;
-        self.size = size;
-        if let Some((pre, suf)) = text.split_once(BOOT_MARKER) {
-            self.prefix = pre.to_string();
-            self.suffix = suf.to_string();
-            self.has_marker = true;
-        } else {
-            self.prefix = text;
-            self.suffix.clear();
-            self.has_marker = false;
-        }
-        Ok(())
-    }
-
-    fn render_metadata(&mut self, path: &Path, metadata: Option<&Value>) -> Result<String, String> {
-        self.ensure_loaded(path)?;
-        if !self.has_marker {
-            return Ok(self.prefix.clone());
-        }
-        match metadata {
-            Some(meta) => {
-                let serialized = serialize_boot_data(meta);
-                let mut out = String::with_capacity(
-                    self.prefix.len() + self.suffix.len() + serialized.len() + 26,
-                );
-                out.push_str(&self.prefix);
-                out.push_str("window.__CHROME_STREAM_BOOT__=");
-                out.push_str(&serialized);
-                out.push(';');
-                out.push_str(&self.suffix);
-                Ok(out)
-            }
-            None => {
-                let mut out = String::with_capacity(
-                    self.prefix.len() + BOOT_MARKER.len() + self.suffix.len(),
-                );
-                out.push_str(&self.prefix);
-                out.push_str(BOOT_MARKER);
-                out.push_str(&self.suffix);
-                Ok(out)
-            }
-        }
-    }
-}
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-fn serialize_boot_data(val: &impl Serialize) -> String {
-    let raw = serde_json::to_string(val).unwrap_or_else(|_| "null".to_string());
-    let mut out = String::with_capacity(raw.len() + 32);
-    for ch in raw.chars() {
-        match ch {
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-#[derive(Clone)]
-struct BootSnapshot {
-    metadata: Value,
-    #[cfg_attr(not(test), allow(dead_code))]
-    image: Arc<str>,
-}
-
-impl BootSnapshot {
-    fn from_relay(mut metadata: Value) -> Option<Self> {
-        let obj = metadata.as_object_mut()?;
-        let image = match obj.remove("imageDataUrl") {
-            Some(Value::String(data)) if data.len() <= BOOT_SNAPSHOT_MAX_DATA_URL_CHARS => {
-                Arc::from(data)
-            }
-            Some(Value::String(_)) => {
-                clear_boot_frame(&mut metadata);
-                Arc::from("")
-            }
-            _ => Arc::from(""),
-        };
-        redact_relay_payload(&mut metadata);
-        if let Some(obj) = metadata.as_object_mut() {
-            obj.insert("appVersion".to_string(), json!(APP_VERSION));
-            if obj.get("bootTs").and_then(Value::as_u64).is_none() {
-                obj.insert("bootTs".to_string(), json!(now_epoch_ms()));
-            }
-        }
-        Some(Self { metadata, image })
-    }
-}
-
-fn clear_boot_frame(snapshot: &mut Value) {
-    snapshot["seq"] = json!(0);
-    snapshot["frameHash"] = json!("");
-    snapshot["imageBytes"] = json!(0);
-    snapshot["changed"] = json!(false);
-    snapshot["unchanged"] = json!(true);
-}
-
-pub fn stage_status_from_snapshot(snap: &Value) -> Value {
-    let mut out = json!({ "hostname": "localhost" });
-    for key in [
-        "connected",
-        "connecting",
-        "paused",
-        "screencastPausedIdle",
-        "noTabs",
-        "chromeReady",
-    ] {
-        if let Some(value) = snap[key].as_bool() {
-            out[key] = json!(value);
-        }
-    }
-    for key in ["epoch", "pauseEpoch"] {
-        if let Some(value) = snap[key].as_u64() {
-            out[key] = json!(value);
-        }
-    }
-    out["connectionMode"] = match snap["connectionMode"].as_str() {
-        Some(mode @ ("personal" | "remote")) => json!(mode),
-        _ => Value::Null,
-    };
-    out["remotePort"] = snap["remotePort"]
-        .as_u64()
-        .and_then(|port| u16::try_from(port).ok())
-        .filter(|&port| port > 0)
-        .map(|port| json!(port))
-        .unwrap_or(Value::Null);
-    out["portFile"] = json!({
-        "exists": snap["portFile"]["exists"].as_bool().unwrap_or(false),
-        "valid": snap["portFile"]["valid"].as_bool().unwrap_or(false),
-        "stale": snap["portFile"]["stale"].as_bool().unwrap_or(false),
-        "port": snap["portFile"]["port"].as_u64().and_then(|port| u16::try_from(port).ok()),
-    });
-    out
-}
-
-struct SwrState {
-    snapshot: Option<BootSnapshot>,
-    updated_at: Option<Instant>,
-    refreshing: bool,
-    generation: u64,
-    revokes_in_flight: usize,
-}
-
-/// Stale-While-Revalidate cache for relay `boot_snapshot` + Chrome readiness.
-/// Populated asynchronously at `chrome-stream-mcp serve` startup so first-click `resources/read`
-/// and `chrome_stream_stage` return from RAM in <0.5 ms without blocking on relay spawn or IPC.
-pub struct SwrBootCache {
-    relay: Arc<dyn RelayBackend>,
-    state: Mutex<SwrState>,
-    ready_cv: Condvar,
-    #[cfg(not(test))]
-    stop_mu: Mutex<bool>,
-    #[cfg(not(test))]
-    stop_cv: Condvar,
-}
-
-impl SwrBootCache {
-    pub fn new(relay: Arc<dyn RelayBackend>) -> Arc<Self> {
-        Arc::new(Self {
-            relay,
-            state: Mutex::new(SwrState {
-                snapshot: None,
-                updated_at: None,
-                refreshing: false,
-                generation: 0,
-                revokes_in_flight: 0,
-            }),
-            ready_cv: Condvar::new(),
-            #[cfg(not(test))]
-            stop_mu: Mutex::new(false),
-            #[cfg(not(test))]
-            stop_cv: Condvar::new(),
-        })
-    }
-
-    #[cfg(test)]
-    fn is_warm(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .snapshot
-            .is_some()
-    }
-
-    fn fetch_from_relay(&self, timeout: Duration) -> Option<BootSnapshot> {
-        self.relay
-            .call("boot_snapshot", json!({}), timeout)
-            .or_else(|_| self.relay.call("status", json!({}), timeout))
-            .ok()
-            .and_then(BootSnapshot::from_relay)
-    }
-
-    fn finish_refresh(
-        &self,
-        generation: u64,
-        previous_update: Option<Instant>,
-        fetched: Option<BootSnapshot>,
-        clear_on_failure: bool,
-    ) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.generation != generation {
-            return;
-        }
-        if st.updated_at == previous_update {
-            if let Some(snapshot) = fetched {
-                st.snapshot = Some(snapshot);
-                st.updated_at = Some(Instant::now());
-            } else if clear_on_failure {
-                st.snapshot = None;
-                st.updated_at = None;
-            }
-        }
-        st.refreshing = false;
-        self.ready_cv.notify_all();
-    }
-
-    /// Triggers a single-flight background refresh (warms relay connection + fetches snapshot).
-    pub fn prewarm_async(self: &Arc<Self>, warm_relay: bool) {
-        let (generation, previous_update) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.refreshing || st.revokes_in_flight != 0 {
-                return;
-            }
-            st.refreshing = true;
-            (st.generation, st.updated_at)
-        };
-        let me = Arc::clone(self);
-        let worker = thread::Builder::new()
-            .name("chrome-stream-warm".to_string())
-            .spawn(move || {
-                if warm_relay {
-                    let _ = me.relay.warm();
-                    // Also nudge relay's Chrome readiness check asynchronously without downgrading active streams.
-                    let _ = me.relay.call("warm", json!({}), Duration::from_millis(800));
-                }
-                let fetched = me.fetch_from_relay(Duration::from_millis(1500));
-                me.finish_refresh(generation, previous_update, fetched, false);
-            });
-        if worker.is_err() {
-            self.finish_refresh(generation, previous_update, None, false);
-        }
-    }
-
-    /// Returns cached snapshot immediately (<0.1 ms) if within `max_stale_ttl` (triggering async
-    /// revalidation past `SWR_FRESH_TTL`). Revalidates synchronously when cold or expired.
-    fn get_swr_with_ttl(
-        self: &Arc<Self>,
-        cold_wait: Duration,
-        max_stale_ttl: Duration,
-    ) -> Option<BootSnapshot> {
-        let (
-            cached,
-            needs_bg_refresh,
-            wait_in_flight,
-            clear_on_failure,
-            generation,
-            previous_update,
-        ) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.revokes_in_flight != 0 {
-                return None;
-            }
-            let age = st.updated_at.map(|t| t.elapsed());
-            if let Some(snap) = st
-                .snapshot
-                .clone()
-                .filter(|_| age.is_some_and(|a| a <= max_stale_ttl))
-            {
-                let stale = age.is_none_or(|a| a >= SWR_FRESH_TTL);
-                let bg = stale && !st.refreshing;
-                if bg {
-                    st.refreshing = true;
-                }
-                (Some(snap), bg, false, false, st.generation, st.updated_at)
-            } else if st.refreshing {
-                (None, false, true, false, st.generation, st.updated_at)
-            } else {
-                let expired = st.snapshot.is_some();
-                st.refreshing = true;
-                (None, false, false, expired, st.generation, st.updated_at)
-            }
-        };
-
-        if let Some(snap) = cached {
-            if needs_bg_refresh {
-                let me = Arc::clone(self);
-                let worker = thread::Builder::new()
-                    .name("chrome-stream-swr".to_string())
-                    .spawn(move || {
-                        let fetched = me.fetch_from_relay(Duration::from_millis(1500));
-                        me.finish_refresh(generation, previous_update, fetched, false);
-                    });
-                if worker.is_err() {
-                    self.finish_refresh(generation, previous_update, None, false);
-                }
-            }
-            return Some(snap);
-        }
-
-        if wait_in_flight {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.refreshing && !cold_wait.is_zero() {
-                let (guard, _) = self
-                    .ready_cv
-                    .wait_timeout_while(st, cold_wait, |s| {
-                        s.refreshing
-                            && s.generation == generation
-                            && s.updated_at == previous_update
-                    })
-                    .unwrap_or_else(|e| e.into_inner());
-                st = guard;
-            }
-            if st.revokes_in_flight != 0
-                || st.updated_at.is_none_or(|t| t.elapsed() > max_stale_ttl)
-            {
-                return None;
-            }
-            return st.snapshot.clone();
-        }
-
-        // Cold or expired path with no in-flight refresh: fetch synchronously once (bounded).
-        let fetched = self.fetch_from_relay(cold_wait.max(Duration::from_millis(200)));
-        self.finish_refresh(generation, previous_update, fetched, clear_on_failure);
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.revokes_in_flight != 0 || st.updated_at.is_none_or(|t| t.elapsed() > max_stale_ttl) {
-            return None;
-        }
-        st.snapshot.clone()
-    }
-
-    fn get_swr(self: &Arc<Self>, cold_wait: Duration) -> Option<BootSnapshot> {
-        self.get_swr_with_ttl(cold_wait, SWR_MAX_STALE_TTL)
-    }
-
-    pub fn stage_status(self: &Arc<Self>, cold_wait: Duration) -> Option<Value> {
-        self.get_swr_with_ttl(cold_wait, SWR_FRESH_TTL)
-            .map(|snapshot| stage_status_from_snapshot(&snapshot.metadata))
-    }
-
-    #[cfg(not(test))]
-    fn refresh_keep_fresh(&self) {
-        let (generation, previous_update) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.refreshing
-                || st.revokes_in_flight != 0
-                || st
-                    .updated_at
-                    .is_some_and(|t| t.elapsed() < KEEP_FRESH_INTERVAL)
-            {
-                return;
-            }
-            st.refreshing = true;
-            (st.generation, st.updated_at)
-        };
-        let fetched = self.fetch_from_relay(Duration::from_millis(1500));
-        self.finish_refresh(generation, previous_update, fetched, false);
-    }
-
-    #[cfg(not(test))]
-    fn wait_stop(&self, timeout: Duration) -> bool {
-        let Ok(guard) = self.stop_mu.lock() else {
-            return true;
-        };
-        if *guard {
-            return true;
-        }
-        let (guard, _) = self
-            .stop_cv
-            .wait_timeout_while(guard, timeout, |stopped| !*stopped)
-            .unwrap_or_else(|e| e.into_inner());
-        *guard
-    }
-
-    #[cfg(not(test))]
-    fn stop_keep_fresh(&self) {
-        if let Ok(mut stopped) = self.stop_mu.lock() {
-            *stopped = true;
-            self.stop_cv.notify_all();
-        }
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .generation
-    }
-
-    pub fn begin_revoke(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation += 1;
-        st.revokes_in_flight += 1;
-        st.snapshot = None;
-        st.updated_at = None;
-        st.refreshing = false;
-        self.ready_cv.notify_all();
-    }
-
-    pub fn finish_revoke(&self, confirmed: Option<&Value>) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation += 1;
-        st.revokes_in_flight -= 1;
-        if st.revokes_in_flight == 0 {
-            if let Some(sc) = confirmed {
-                Self::merge_result(&mut st, sc);
-            }
-        }
-        self.ready_cv.notify_all();
-    }
-
-    /// Merges metadata in place and keeps the cached pixels shared on unchanged frames.
-    pub fn update_from_tool_result(&self, generation: u64, sc: &Value) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.generation != generation || st.revokes_in_flight != 0 {
-            return;
-        }
-        Self::merge_result(&mut st, sc);
-        self.ready_cv.notify_all();
-    }
-
-    fn merge_result(st: &mut SwrState, sc: &Value) {
-        let BootSnapshot {
-            metadata: snap,
-            image,
-        } = st.snapshot.get_or_insert_with(|| BootSnapshot {
-            metadata: json!({
-                "hostname": "localhost",
-                "appVersion": APP_VERSION,
-                "connected": false,
-                "connectionMode": Value::Null,
-                "crisp": false,
-                "format": Value::Null,
-                "connecting": false,
-                "tabs": [],
-                "tabsHash": "empty",
-                "changed": false,
-                "unchanged": true,
-                "seq": 0,
-                "frameHash": "",
-                "imageBytes": 0,
-                "qualityApplied": "low",
-            }),
-            image: Arc::from(""),
-        });
-
-        let connected = sc.get("connected").and_then(|v| v.as_bool());
-        if let Some(c) = connected {
-            snap["connected"] = json!(c);
-        }
-        let mut mode_changed = false;
-        if let Some(mode) = sc.get("connectionMode") {
-            mode_changed = snap.get("connectionMode") != Some(mode);
-            snap["connectionMode"] = mode.clone();
-            if mode == "personal" {
-                snap["remotePort"] = Value::Null;
-            }
-        }
-        if let Some(rp) = sc.get("remotePort") {
-            snap["remotePort"] = rp.clone();
-        }
-        for key in ["locale", "pauseEpoch", "connecting"] {
-            if let Some(value) = sc.get(key) {
-                snap[key] = value.clone();
-            }
-        }
-        if let Some(pf) = sc.get("portFile") {
-            if !pf.is_null() {
-                snap["portFile"] = pf.clone();
-                if let Some(valid) = pf.get("valid").and_then(|v| v.as_bool()) {
-                    snap["chromeReady"] = json!(valid);
-                }
-            }
-        }
-
-        if connected == Some(false) {
-            snap["connectionMode"] = Value::Null;
-            snap["remotePort"] = Value::Null;
-            snap["crisp"] = json!(false);
-            snap["format"] = Value::Null;
-            snap["paused"] = json!(false);
-            snap["screencastPausedIdle"] = json!(false);
-            snap["noTabs"] = json!(false);
-            snap["dialog"] = Value::Null;
-            snap["tabs"] = json!([]);
-            snap["tabsHash"] = json!("empty");
-            snap["activeTargetId"] = Value::Null;
-            snap["page"] =
-                json!({ "title": "", "url": "", "viewportWidth": 1280, "viewportHeight": 800 });
-            clear_boot_frame(snap);
-            *image = Arc::from("");
-        } else {
-            if let Some(p) = sc.get("paused").and_then(|v| v.as_bool()) {
-                snap["paused"] = json!(p);
-            }
-            if let Some(idle) = sc.get("screencastPausedIdle").and_then(|v| v.as_bool()) {
-                snap["screencastPausedIdle"] = json!(idle);
-            }
-            if let Some(dlg) = sc.get("dialog") {
-                snap["dialog"] = dlg.clone();
-            }
-            let no_tabs = sc
-                .get("noTabs")
-                .and_then(Value::as_bool)
-                .or_else(|| sc.get("tabs").and_then(Value::as_array).map(Vec::is_empty))
-                .unwrap_or_else(|| snap["noTabs"] == true);
-            let prev_tid = snap
-                .get("activeTargetId")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            if no_tabs {
-                snap["noTabs"] = json!(true);
-                snap["activeTargetId"] = Value::Null;
-            } else {
-                snap["noTabs"] = json!(false);
-                if let Some(tid) = sc.get("activeTargetId") {
-                    if !tid.is_null() {
-                        snap["activeTargetId"] = tid.clone();
-                    }
-                }
-            }
-            let new_tid = snap
-                .get("activeTargetId")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            let target_changed = prev_tid != new_tid;
-
-            if let Some(ep) = sc.get("epoch") {
-                if !ep.is_null() {
-                    snap["epoch"] = ep.clone();
-                }
-            }
-            if let Some(tabs) = sc.get("tabs") {
-                if tabs.is_array() {
-                    snap["tabs"] = tabs.clone();
-                }
-            }
-            if let Some(th) = sc.get("tabsHash").and_then(|v| v.as_str()) {
-                if !th.is_empty() {
-                    snap["tabsHash"] = json!(th);
-                }
-            }
-            if let Some(page) = sc.get("page") {
-                if page.is_object() {
-                    snap["page"] = page.clone();
-                }
-            }
-            if let Some(q) = sc.get("qualityApplied").and_then(|v| v.as_str()) {
-                snap["qualityApplied"] = json!(q);
-            }
-
-            if target_changed || mode_changed || no_tabs {
-                clear_boot_frame(snap);
-                *image = Arc::from("");
-                snap["crisp"] = json!(false);
-                snap["format"] = Value::Null;
-            }
-            if !no_tabs {
-                for key in ["crisp", "format"] {
-                    if let Some(value) = sc.get(key) {
-                        snap[key] = value.clone();
-                    }
-                }
-                if sc["changed"] == true {
-                    let img = sc["imageDataUrl"].as_str().unwrap_or("");
-                    if !img.is_empty() && img.len() <= BOOT_SNAPSHOT_MAX_DATA_URL_CHARS {
-                        if snap["frameHash"] != sc["frameHash"] || image.is_empty() {
-                            *image = Arc::from(img);
-                        }
-                        for key in ["imageBytes", "seq", "frameHash"] {
-                            snap[key] = sc[key].clone();
-                        }
-                        snap["changed"] = json!(true);
-                        snap["unchanged"] = json!(false);
-                    } else {
-                        clear_boot_frame(snap);
-                        *image = Arc::from("");
-                    }
-                }
-            }
-        }
-
-        redact_relay_payload(snap);
-        snap["appVersion"] = json!(APP_VERSION);
-        snap["bootTs"] = json!(now_epoch_ms());
-        st.updated_at = Some(Instant::now());
     }
 }
 
 pub struct McpServer {
     relay: Arc<dyn RelayBackend>,
-    panel_html_path: PathBuf,
-    html_cache: Arc<Mutex<HtmlCache>>,
+    html_loader: Arc<HtmlLoader>,
     swr_cache: Arc<SwrBootCache>,
     settings: Option<Arc<SettingsStore>>,
     client_supports_apps: OnceLock<bool>,
@@ -688,19 +85,7 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn is_app_only_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "chrome_stream_frame"
-            | "chrome_stream_input"
-            | "chrome_stream_launch"
-            | "chrome_stream_launch_remote"
-            | "chrome_stream_config"
-    )
-}
-
 impl McpServer {
-    #[cfg(test)]
     pub fn new(relay: Arc<dyn RelayBackend>, panel_html_path: PathBuf) -> Arc<Self> {
         Self::with_settings(relay, panel_html_path, None)
     }
@@ -711,10 +96,10 @@ impl McpServer {
         settings: Option<Arc<SettingsStore>>,
     ) -> Arc<Self> {
         let swr_cache = SwrBootCache::new(Arc::clone(&relay));
+        let html_loader = Arc::new(HtmlLoader::new("", BOOT_MARKER, vec![panel_html_path]));
         Arc::new(Self {
             relay,
-            panel_html_path,
-            html_cache: Arc::new(Mutex::new(HtmlCache::default())),
+            html_loader,
             swr_cache,
             settings,
             client_supports_apps: OnceLock::new(),
@@ -722,17 +107,11 @@ impl McpServer {
     }
 
     pub fn prewarm_startup(&self) {
-        let html_cache = Arc::clone(&self.html_cache);
-        let panel_path = self.panel_html_path.clone();
+        let html_loader = Arc::clone(&self.html_loader);
         let swr = Arc::clone(&self.swr_cache);
         let _ = thread::Builder::new()
             .name("chrome-stream-html".to_string())
-            .spawn(move || {
-                let _ = html_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .ensure_loaded(&panel_path);
-            });
+            .spawn(move || html_loader.prewarm());
         swr.prewarm_async(true);
     }
 
@@ -741,22 +120,61 @@ impl McpServer {
     }
 
     pub fn handle_message(&self, msg: &Value) -> Option<Value> {
+        self.handle_message_reply(msg).map(McpReply::into_value)
+    }
+
+    pub fn handle_message_reply(&self, msg: &Value) -> Option<McpReply> {
         if !valid_request(msg) {
-            return Some(error_response(Value::Null, -32600, "Invalid Request"));
+            return Some(McpReply::Value(error_response(
+                Value::Null,
+                -32600,
+                "Invalid Request",
+            )));
         }
-        let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
-        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let req_id = msg.get("id")?.clone();
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        // JSON-RPC notifications have no `id` and expect no reply.
-        let req_id = id?;
+        if method == "tools/call" {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            if is_app_only_tool(name) && !self.apps_capable() {
+                return Some(McpReply::Value(error_response(
+                    req_id,
+                    -32602,
+                    &format!("Tool {name} requires MCP Apps UI capability"),
+                )));
+            }
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let tool_reply = dispatch_tool_reply(
+                &self.relay,
+                Some(&self.swr_cache),
+                self.settings.as_ref(),
+                name,
+                args,
+            );
+            return Some(match tool_reply.image_data_url {
+                Some(image_data_url) => McpReply::ToolWithImage {
+                    id: req_id,
+                    body: tool_reply.body,
+                    image_data_url,
+                },
+                None => McpReply::Value(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": tool_reply.body
+                })),
+            });
+        }
 
         let result = match method {
             "initialize" => {
                 let ver = params
                     .get("protocolVersion")
-                    .and_then(|v| v.as_str())
-                    .filter(|version| SUPPORTED_PROTOCOL_VERSIONS.contains(version))
+                    .and_then(Value::as_str)
+                    .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
                     .unwrap_or(LATEST_PROTOCOL_VERSION);
                 let client_supports_apps = *self
                     .client_supports_apps
@@ -768,10 +186,7 @@ impl McpServer {
                 Ok(json!({
                     "protocolVersion": ver,
                     "capabilities": capabilities,
-                    "serverInfo": {
-                        "name": "chrome-stream-mcp",
-                        "version": APP_VERSION
-                    }
+                    "serverInfo": { "name": "chrome-stream-mcp", "version": APP_VERSION }
                 }))
             }
             "ping" => Ok(json!({})),
@@ -782,57 +197,22 @@ impl McpServer {
                     "title": "Remote Cast",
                     "description": "Low-bandwidth adaptive screencast viewer and interactive controller for local Google Chrome tabs.",
                     "mimeType": APP_MIME,
-                    "_meta": {
-                        "ui": {
-                            "prefersBorder": false
-                        }
-                    }
+                    "_meta": { "ui": { "prefersBorder": false } }
                 }]
             })),
             "resources/read" => self.handle_read_resource(&params),
-            "tools/list" => Ok(json!({
-                "tools": tool_definitions(self.apps_capable())
-            })),
-            "tools/call" => {
-                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if is_app_only_tool(name) && !self.apps_capable() {
-                    Err((
-                        -32602,
-                        format!("Tool {name} requires MCP Apps UI capability"),
-                    ))
-                } else {
-                    let args = params
-                        .get("arguments")
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
-                    Ok(dispatch_tool_with_context(
-                        &self.relay,
-                        Some(&self.swr_cache),
-                        self.settings.as_ref(),
-                        name,
-                        args,
-                    ))
-                }
-            }
+            "tools/list" => Ok(json!({ "tools": tool_definitions(self.apps_capable()) })),
             _ => Err((-32601, format!("Method not found: {method}"))),
         };
 
-        match result {
-            Ok(res) => Some(json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": res
-            })),
-            Err((code, message)) => Some(json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": { "code": code, "message": message }
-            })),
-        }
+        Some(McpReply::Value(match result {
+            Ok(res) => json!({ "jsonrpc": "2.0", "id": req_id, "result": res }),
+            Err((code, message)) => error_response(req_id, code, &message),
+        }))
     }
 
     fn handle_read_resource(&self, params: &Value) -> Result<Value, (i64, String)> {
-        let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+        let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
         if uri != STAGE_URI {
             return Err((-32602, format!("Unknown resource URI: {uri}")));
         }
@@ -843,8 +223,6 @@ impl McpServer {
             .flatten()
             .map(|bd| bd.metadata);
         if let Some(meta) = boot_meta.as_mut() {
-            // Strip any frame payload from boot JSON so `resources/read` HTML stays < 65 KiB
-            // and never blocks Frame-0 paint on a 100 KB base64 JPEG.
             clear_boot_frame(meta);
             if let Some(obj) = meta.as_object_mut() {
                 obj.remove("imageDataUrl");
@@ -862,12 +240,14 @@ impl McpServer {
                 boot_meta = BootSnapshot::from_relay(meta).map(|bd| bd.metadata);
             }
         }
-        let raw_html = self
-            .html_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .render_metadata(&self.panel_html_path, boot_meta.as_ref())
-            .map_err(|e| (-32603, e))?;
+        let tpl = self.html_loader.load();
+        if !tpl.has_placeholder() && tpl.render_with_boot("").is_empty() {
+            return Err((-32603, "Failed reading panel HTML".to_string()));
+        }
+        let raw_html = match boot_meta.as_ref() {
+            Some(meta) => tpl.render_with_global_json("__CHROME_STREAM_BOOT__", meta),
+            None => tpl.render_with_boot(BOOT_MARKER),
+        };
         let eff_light = self.settings.as_ref().is_some_and(|store| {
             let cfg = store.current();
             let eff = if cfg.theme == "system" {
@@ -903,11 +283,7 @@ impl McpServer {
                 "uri": STAGE_URI,
                 "mimeType": APP_MIME,
                 "text": html,
-                "_meta": {
-                    "ui": {
-                        "prefersBorder": false
-                    }
-                }
+                "_meta": { "ui": { "prefersBorder": false } }
             }]
         }))
     }
@@ -915,8 +291,6 @@ impl McpServer {
 
 pub fn run_stdio_server(cfg: &Config) -> Result<(), String> {
     let relay_client = RelayClient::from_config(cfg);
-    // Keep settings alongside the active relay socket so standalone and Agy Deck stay in sync
-    // when sharing the same user relay socket.
     let settings_dir = if cfg.relay_sock_from_env {
         socket_parent(&cfg.relay_sock).to_path_buf()
     } else {
@@ -928,9 +302,6 @@ pub fn run_stdio_server(cfg: &Config) -> Result<(), String> {
         cfg.panel_html.clone(),
         settings,
     );
-
-    // Immediately pre-warm panel HTML, detached relay connection, Chrome readiness,
-    // and SWR boot snapshot off the critical stdio startup path.
     server.prewarm_startup();
 
     #[cfg(not(test))]
@@ -950,7 +321,7 @@ pub fn run_stdio_server(cfg: &Config) -> Result<(), String> {
     let res = run_stdio_loop(
         Arc::clone(&server),
         BufReader::new(stdin.lock()),
-        BufWriter::new(io::stdout()),
+        BufWriter::with_capacity(256 * 1024, io::stdout()),
     );
 
     #[cfg(not(test))]
@@ -960,8 +331,73 @@ pub fn run_stdio_server(cfg: &Config) -> Result<(), String> {
             let _ = handle.join();
         }
     }
-
     res
+}
+
+fn write_mcp_reply<W: Write>(writer: &Mutex<W>, reply: McpReply) {
+    match reply {
+        McpReply::ToolWithImage {
+            id,
+            body,
+            image_data_url,
+        } if is_safe_base64_data_url(&image_data_url)
+            && body.as_object().is_some_and(|o| {
+                o.len() == 2
+                    && o.contains_key("content")
+                    && o["structuredContent"]
+                        .as_object()
+                        .is_some_and(|sc| !sc.contains_key("imageDataUrl"))
+            }) =>
+        {
+            let mut sc_buf = Vec::with_capacity(1024);
+            if serde_json::to_writer(&mut sc_buf, &body["structuredContent"]).is_ok()
+                && sc_buf.starts_with(b"{")
+                && sc_buf.ends_with(b"}")
+            {
+                sc_buf.pop();
+                let mut output = writer.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = output
+                    .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":")
+                    .and_then(|_| {
+                        serde_json::to_writer(&mut *output, &id).map_err(io::Error::other)
+                    })
+                    .and_then(|_| output.write_all(b",\"result\":{\"content\":"))
+                    .and_then(|_| {
+                        serde_json::to_writer(&mut *output, &body["content"])
+                            .map_err(io::Error::other)
+                    })
+                    .and_then(|_| output.write_all(b",\"structuredContent\":"))
+                    .and_then(|_| output.write_all(&sc_buf))
+                    .and_then(|_| {
+                        if sc_buf.len() > 1 {
+                            output.write_all(b",")
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .and_then(|_| output.write_all(b"\"imageDataUrl\":\""))
+                    .and_then(|_| output.write_all(image_data_url.as_bytes()))
+                    .and_then(|_| output.write_all(b"\"}}}\n"))
+                    .and_then(|_| output.flush());
+                return;
+            }
+            let val = McpReply::ToolWithImage {
+                id,
+                body,
+                image_data_url,
+            }
+            .into_value();
+            write_mcp_reply(writer, McpReply::Value(val));
+        }
+        other => {
+            let val = other.into_value();
+            let mut output = writer.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = serde_json::to_writer(&mut *output, &val)
+                .map_err(io::Error::other)
+                .and_then(|_| output.write_all(b"\n"))
+                .and_then(|_| output.flush());
+        }
+    }
 }
 
 pub fn run_stdio_loop<R: BufRead, W: Write + Send + 'static>(
@@ -973,11 +409,6 @@ pub fn run_stdio_loop<R: BufRead, W: Write + Send + 'static>(
     let in_flight = Arc::new(AtomicUsize::new(0));
     let mut handles: Vec<thread::JoinHandle<()>> = Vec::new();
     let mut line = Vec::new();
-    let write = |writer: &Mutex<W>, response: Value| {
-        let mut output = writer.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = writeln!(output, "{response}");
-        let _ = output.flush();
-    };
 
     let outcome = loop {
         match read_bounded_line(&mut reader, &mut line, MAX_MCP_REQUEST_BYTES) {
@@ -985,16 +416,19 @@ pub fn run_stdio_loop<R: BufRead, W: Write + Send + 'static>(
             Ok(_) => {}
             Err(err) => {
                 if err.kind() == io::ErrorKind::InvalidData {
-                    write(
+                    write_mcp_reply(
                         &writer,
-                        error_response(Value::Null, -32700, &err.to_string()),
+                        McpReply::Value(error_response(Value::Null, -32700, &err.to_string())),
                     );
                 }
                 break Err(format!("MCP stdio read error: {err}"));
             }
         }
         let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
-            write(&writer, error_response(Value::Null, -32700, "Parse error"));
+            write_mcp_reply(
+                &writer,
+                McpReply::Value(error_response(Value::Null, -32700, "Parse error")),
+            );
             continue;
         };
 
@@ -1004,17 +438,19 @@ pub fn run_stdio_loop<R: BufRead, W: Write + Send + 'static>(
                 Some("resources/read" | "tools/call")
             )
         {
-            if let Some(resp) = server.handle_message(&msg) {
-                write(&writer, resp);
+            if let Some(resp) = server.handle_message_reply(&msg) {
+                write_mcp_reply(&writer, resp);
             }
             continue;
         }
         let Some(id) = msg.get("id") else { continue };
         if in_flight.load(Ordering::SeqCst) >= MAX_CONCURRENT_REQUESTS {
-            write(&writer, error_response(id.clone(), -32000, "Server busy"));
+            write_mcp_reply(
+                &writer,
+                McpReply::Value(error_response(id.clone(), -32000, "Server busy")),
+            );
             continue;
         }
-        // Reclaim finished JoinHandles throughout a long-running session.
         if handles.len() >= MAX_CONCURRENT_REQUESTS {
             handles.retain(|h| !h.is_finished());
         }
@@ -1023,8 +459,8 @@ pub fn run_stdio_loop<R: BufRead, W: Write + Send + 'static>(
         let wr = Arc::clone(&writer);
         let count = Arc::clone(&in_flight);
         let spawn = thread::Builder::new().spawn(move || {
-            if let Some(resp) = srv.handle_message(&msg) {
-                write(&wr, resp);
+            if let Some(resp) = srv.handle_message_reply(&msg) {
+                write_mcp_reply(&wr, resp);
             }
             count.fetch_sub(1, Ordering::SeqCst);
         });
@@ -1046,8 +482,10 @@ pub fn run_stdio_loop<R: BufRead, W: Write + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::io::Cursor;
     use std::sync::mpsc;
+    use std::time::{Instant, SystemTime};
 
     #[derive(Clone, Default)]
     struct SharedOutput(Arc<Mutex<Vec<u8>>>);
@@ -1189,13 +627,7 @@ mod tests {
 
     #[test]
     fn mcp_negotiates_only_supported_protocol_versions() {
-        let server = McpServer::new(
-            Arc::new(DummyRelay {
-                delay_ms: 0,
-                poll_attempts: AtomicUsize::new(0),
-            }),
-            PathBuf::new(),
-        );
+        let server = McpServer::new(dummy_relay(), PathBuf::new());
         for (requested, expected) in [
             ("2025-11-25", "2025-11-25"),
             ("2025-06-18", "2025-06-18"),
@@ -1216,13 +648,7 @@ mod tests {
 
     #[test]
     fn mcp_lists_app_only_tools_for_clients_that_advertise_apps() {
-        let server = McpServer::new(
-            Arc::new(DummyRelay {
-                delay_ms: 0,
-                poll_attempts: AtomicUsize::new(0),
-            }),
-            PathBuf::new(),
-        );
+        let server = McpServer::new(dummy_relay(), PathBuf::new());
         let list_tools = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
         assert_eq!(
             server.handle_message(&list_tools).unwrap()["result"]["tools"]
@@ -1310,7 +736,6 @@ mod tests {
             }
         }
 
-        // Plain session (last iteration had apps=false) MUST reject app-only tools in tools/call.
         for blocked in [
             "chrome_stream_frame",
             "chrome_stream_input",
@@ -1326,7 +751,6 @@ mod tests {
             assert_eq!(err_reply["error"]["code"], -32602);
         }
 
-        // The first initialize freezes Apps negotiation for both kinds of session.
         initialize(&server, json!({}));
         let repeat = initialize(&server, apps_capabilities());
         assert!(repeat["result"]["capabilities"]["extensions"].is_null());
@@ -1369,13 +793,7 @@ mod tests {
         )
         .unwrap();
 
-        let srv = McpServer::new(
-            Arc::new(DummyRelay {
-                delay_ms: 0,
-                poll_attempts: AtomicUsize::new(0),
-            }),
-            html_path,
-        );
+        let srv = McpServer::new(dummy_relay(), html_path);
         let input = [
             json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                 "protocolVersion": "2025-06-18",
@@ -1403,7 +821,6 @@ mod tests {
         let html = r3["result"]["contents"][0]["text"].as_str().unwrap();
         assert!(html.contains("window.__CHROME_STREAM_BOOT__="));
         assert!(html.contains(&format!("\"appVersion\":\"{APP_VERSION}\"")));
-        // XSS escape & privacy redaction checks
         assert!(!html.contains("</script><script>alert(1)"));
         assert!(html.contains("\\u003c/script\\u003e"));
         assert!(!html.contains("private-laptop.local"));
@@ -1427,10 +844,7 @@ mod tests {
         );
         for tool in tools {
             let desc = tool["description"].as_str().unwrap();
-            assert!(
-                desc.is_ascii(),
-                "tool description must be clean English ASCII: {desc}"
-            );
+            assert!(desc.is_ascii());
         }
 
         let r5 = responses.iter().find(|r| r["id"] == 5).unwrap();
@@ -1454,12 +868,8 @@ mod tests {
         assert_eq!(fsc["activeTargetId"], "t2");
         assert_eq!(fsc["qualityApplied"], "ultra");
 
-        // Verify handle_input measures and returns serverMs even when relay omits it
         let in_resp = dispatch_tool_with_cache(
-            &(Arc::new(DummyRelay {
-                delay_ms: 0,
-                poll_attempts: AtomicUsize::new(0),
-            }) as Arc<dyn RelayBackend>),
+            &dummy_relay(),
             None,
             "chrome_stream_input",
             json!({ "events": [{ "action": "click", "x": 10, "y": 20 }] }),
@@ -1477,28 +887,16 @@ mod tests {
         for tool in list {
             let name = tool["name"].as_str().unwrap();
             let full = format!("mcp_chrome-stream-mcp_chrome-stream-mcp_{name}");
-            assert!(
-                !full.is_empty() && full.len() <= 64,
-                "tool {full} exceeds 64-char limit ({})",
-                full.len()
-            );
-            assert!(
-                full.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
-                "tool {full} violates ^[a-zA-Z0-9_-]{{1,64}}$"
-            );
+            assert!(!full.is_empty() && full.len() <= 64);
+            assert!(full
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
         }
-        assert!(
-            !list
-                .iter()
-                .any(|tool| tool["name"] == "chrome_stream_launch_remote"),
-            "legacy alias must not be advertised in tools/list"
-        );
+        assert!(!list
+            .iter()
+            .any(|tool| tool["name"] == "chrome_stream_launch_remote"));
 
-        let relay: Arc<dyn RelayBackend> = Arc::new(DummyRelay {
-            delay_ms: 0,
-            poll_attempts: AtomicUsize::new(0),
-        });
+        let relay = dummy_relay();
         for name in ["chrome_stream_launch", "chrome_stream_launch_remote"] {
             let resp = dispatch_tool_with_cache(
                 &relay,
@@ -1512,10 +910,7 @@ mod tests {
 
     #[test]
     fn swr_preserves_remote_metadata_and_crisp_pixels_through_standby() {
-        let relay: Arc<dyn RelayBackend> = Arc::new(DummyRelay {
-            delay_ms: 0,
-            poll_attempts: AtomicUsize::new(0),
-        });
+        let relay = dummy_relay();
         let cache = SwrBootCache::new(Arc::clone(&relay));
         let launched = dispatch_tool_with_cache(
             &relay,
@@ -1603,7 +998,6 @@ mod tests {
         initialize(&srv, apps_capabilities());
         srv.prewarm_startup();
 
-        // Wait for startup background pre-warm to finish once
         for _ in 0..40 {
             if srv.swr_cache.is_warm() {
                 break;
@@ -1612,7 +1006,6 @@ mod tests {
         }
         assert!(srv.swr_cache.is_warm());
 
-        // Subsequent resources/read and chrome_stream_stage MUST return instantaneously without blocking 60ms!
         let t0 = Instant::now();
         let r_res = srv
             .handle_message(&json!({ "jsonrpc": "2.0", "id": 10, "method": "resources/read", "params": { "uri": STAGE_URI } }))
@@ -1692,22 +1085,17 @@ mod tests {
         let srv = McpServer::new(Arc::clone(&relay) as Arc<dyn RelayBackend>, html_path);
         initialize(&srv, apps_capabilities());
 
-        // Populate warm cache with connected snapshot, then simulate out-of-band revoke on relay.
         let initial = srv.swr_cache.get_swr(Duration::from_millis(500)).unwrap();
         assert_eq!(initial.metadata["connected"], true);
         assert_eq!(relay.calls.load(Ordering::SeqCst), 1);
         relay.connected.store(false, Ordering::SeqCst);
 
-        // Within <= 2500ms TTL, cache stays burst-fast without synchronous IPC.
         let burst = srv.swr_cache.get_swr(Duration::from_millis(500)).unwrap();
         assert_eq!(burst.metadata["connected"], true);
         assert_eq!(relay.calls.load(Ordering::SeqCst), 1);
 
-        // Backdate updated_at past 2500ms -> resources/read MUST revalidate synchronously and never inject stale pixels/titles.
-        {
-            let mut st = srv.swr_cache.state.lock().unwrap();
-            st.updated_at = Some(Instant::now() - Duration::from_millis(2600));
-        }
+        srv.swr_cache
+            .backdate_updated_at(Duration::from_millis(2600));
         let read_res = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -1887,10 +1275,7 @@ mod tests {
                 _timeout: Duration,
             ) -> Result<Value, String> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                assert!(
-                    matches!(method, "boot_snapshot" | "status"),
-                    "resources/read must never dial Chrome via {method}"
-                );
+                assert!(matches!(method, "boot_snapshot" | "status"));
                 Err("relay down".into())
             }
         }
@@ -1907,7 +1292,6 @@ mod tests {
         let html_path = dir.join("panel.html");
         fs::write(&html_path, "<script>/*__CHROME_STREAM_BOOT__*/</script>").unwrap();
 
-        // 1. Warm BootSnapshot includes bootTs
         let srv_warm = McpServer::new(dummy_relay(), html_path.clone());
         initialize(&srv_warm, apps_capabilities());
         let warm_read = srv_warm
@@ -1915,13 +1299,11 @@ mod tests {
                 "jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": { "uri": STAGE_URI }
             }))
             .unwrap();
-        let warm_html = warm_read["result"]["contents"][0]["text"].as_str().unwrap();
-        assert!(
-            warm_html.contains("\"bootTs\":"),
-            "warm boot snapshot must include bootTs: {warm_html}"
-        );
+        assert!(warm_read["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"bootTs\":"));
 
-        // 2. Disconnected settings fallback includes bootTs + connected:false + redacted settings
         let store = SettingsStore::new(dir.clone());
         store
             .update_patch(json!({ "lang": "zh-CN", "defaultQuality": "high" }))
@@ -1995,18 +1377,13 @@ mod tests {
         let srv = McpServer::new(Arc::clone(&relay) as Arc<dyn RelayBackend>, html_path);
         initialize(&srv, apps_capabilities());
 
-        // Populate SWR with a 100 KB imageDataUrl, then read_resource -> must strip imageDataUrl & reset frame sync fields
         let r1 = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": { "uri": STAGE_URI }
             }))
             .unwrap();
         let html = r1["result"]["contents"][0]["text"].as_str().unwrap();
-        assert!(
-            html.len() < 4096,
-            "boot HTML must not carry 100KB imageDataUrl: {}",
-            html.len()
-        );
+        assert!(html.len() < 4096);
         assert!(!html.contains("imageDataUrl"));
         assert!(html.contains("\"changed\":false"));
         assert!(html.contains("\"seq\":0"));
@@ -2016,12 +1393,9 @@ mod tests {
             100_023
         );
 
-        // Backdate SWR past SWR_FRESH_TTL (500ms) and update relay port -> chrome_stream_stage must refresh SWR immediately
         relay.port.store(9333, Ordering::SeqCst);
-        {
-            let mut st = srv.swr_cache.state.lock().unwrap();
-            st.updated_at = Some(Instant::now() - Duration::from_millis(600));
-        }
+        srv.swr_cache
+            .backdate_updated_at(Duration::from_millis(600));
         let stage = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "chrome_stream_stage", "arguments": {} }
@@ -2075,5 +1449,63 @@ mod tests {
         assert!(light_html.contains("<body style=\"background:#F8FAFD\">"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stdio_streams_tool_reply_with_out_of_band_image_as_valid_json_rpc() {
+        use crate::relay::ipc::RelayReply;
+
+        struct ZeroCopyFrameRelay;
+        impl RelayBackend for ZeroCopyFrameRelay {
+            fn call(&self, _m: &str, _p: Value, _t: Duration) -> Result<Value, String> {
+                Ok(json!({ "connected": true }))
+            }
+            fn call_reply(
+                &self,
+                method: &str,
+                _p: Value,
+                _t: Duration,
+            ) -> Result<RelayReply, String> {
+                assert_eq!(method, "poll_frame");
+                Ok(RelayReply::WithImage {
+                    meta: json!({
+                        "connected": true,
+                        "activeTargetId": "t1",
+                        "changed": true,
+                        "unchanged": false,
+                        "seq": 3,
+                        "frameHash": "hash-3",
+                        "imageBytes": 3,
+                        "tabsHash": "th",
+                    }),
+                    image_data_url: Arc::from("data:image/jpeg;base64,QUFB"),
+                })
+            }
+        }
+
+        let srv = McpServer::new(Arc::new(ZeroCopyFrameRelay), PathBuf::new());
+        let input = [
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": apps_capabilities()
+            } })
+            .to_string(),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "chrome_stream_frame", "arguments": {}
+            } })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let output = SharedOutput::default();
+        run_stdio_loop(srv, Cursor::new(input.into_bytes()), output.clone()).unwrap();
+        let responses = output.responses();
+        let r2 = responses.iter().find(|r| r["id"] == 2).unwrap();
+        assert_eq!(
+            r2["result"]["structuredContent"]["imageDataUrl"],
+            "data:image/jpeg;base64,QUFB"
+        );
+        assert_eq!(r2["result"]["structuredContent"]["seq"], 3);
+        assert_eq!(r2["result"]["content"][0]["text"], "Frame #3");
     }
 }

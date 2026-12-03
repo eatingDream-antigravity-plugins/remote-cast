@@ -1,17 +1,12 @@
-mod cdp;
-mod config;
-mod i18n;
-mod local_io;
-mod mcp;
-mod relay;
-mod settings;
-mod stream;
-
-use crate::cdp::discovery::{discover_port_file, probe_debug_port_ws_url, PortFileStatus};
-use crate::cdp::launcher::discover_managed_remote_ws_url;
-use crate::config::{Config, APP_VERSION};
-use crate::i18n::{current_lang, Lang};
-use crate::relay::ipc::{probe_relay_ping, RelayBackend, RelayClient};
+use chrome_stream_mcp::cdp::discovery::{
+    discover_port_file, probe_debug_port_ws_url, PortFileStatus,
+};
+use chrome_stream_mcp::cdp::launcher::discover_managed_remote_ws_url;
+use chrome_stream_mcp::config::{Config, APP_VERSION};
+use chrome_stream_mcp::i18n::{current_lang, Lang};
+use chrome_stream_mcp::mcp::server::{run_stdio_server, stage_status_from_snapshot};
+use chrome_stream_mcp::relay::daemon::run_relay_daemon;
+use chrome_stream_mcp::relay::ipc::{probe_relay_ping, RelayBackend, RelayClient};
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
@@ -58,13 +53,11 @@ fn run_doctor(cfg: &Config, as_json: bool) -> ExitCode {
     };
 
     let relay_ping = probe_relay_ping(&cfg.relay_sock).ok();
-    let relay_status = if relay_ping.is_some() {
+    let relay_status = relay_ping.as_ref().and_then(|_| {
         RelayClient::connect_only(cfg.relay_sock.clone())
             .call("status", json!({}), Duration::from_secs(2))
             .ok()
-    } else {
-        None
-    };
+    });
     let report = doctor_report(
         cfg,
         &port_file,
@@ -78,109 +71,85 @@ fn run_doctor(cfg: &Config, as_json: bool) -> ExitCode {
             "{}",
             serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
         );
-    } else {
-        let chrome_ok = report["chrome"]["reachable"].as_bool().unwrap_or(false);
-        let relay_ok = report["relay"]["alive"].as_bool().unwrap_or(false);
-        let panel_ok = report["panel"]["exists"].as_bool().unwrap_or(false);
-        let panel_kib = report["panel"]["bytes"].as_u64().unwrap_or(0) as f64 / 1024.0;
-        match lang {
-            Lang::En => {
-                println!("Remote Cast Doctor (v{APP_VERSION})");
-                println!(
-                    "  Chrome     : {} (DevToolsActivePort valid={}, stale={}, port={:?}, separate={:?}, fallback :{}={})",
-                    if chrome_ok { "READY" } else { "NOT FOUND" },
-                    port_file.valid,
-                    port_file.stale,
-                    port_file.port,
-                    managed_remote,
-                    cfg.debug_port,
-                    debug_port_ws.is_some()
-                );
-                let relay_ver = relay_ping
-                    .as_ref()
-                    .and_then(|p| p["version"].as_str())
-                    .unwrap_or("-");
-                let relay_pid = relay_ping
-                    .as_ref()
-                    .and_then(|p| p["pid"].as_u64())
-                    .map_or_else(|| "-".to_string(), |pid| pid.to_string());
-                println!(
-                    "  Relay Sock : {} ({}, mode={}, version={}, pid={})",
-                    if relay_ok { "ALIVE" } else { "STOPPED" },
-                    cfg.relay_sock.display(),
-                    report["relay"]["socketMode"].as_str().unwrap_or("-"),
-                    relay_ver,
-                    relay_pid
-                );
-                if relay_ok && relay_ver != APP_VERSION {
-                    println!(
-                        "  WARNING    : Running relay version ({relay_ver}) differs from {APP_VERSION}; idle relay will recycle on next connection"
-                    );
-                }
-                if let Some(st) = &relay_status {
-                    println!(
-                        "  Session    : connected={}, activeTargetId={}",
-                        st["connected"].as_bool().unwrap_or(false),
-                        st["activeTargetId"].as_str().unwrap_or("-")
-                    );
-                }
-                println!(
-                    "  Panel HTML : {} ({}, {:.1} KiB)",
-                    if panel_ok { "READY" } else { "MISSING" },
-                    cfg.panel_html.display(),
-                    panel_kib
-                );
-            }
-            Lang::ZhCn => {
-                println!("Remote Cast 诊断报告 (v{APP_VERSION})");
-                println!(
-                    "  Chrome 调试: {} (DevToolsActivePort 有效={}, 过期={}, 端口={:?}, 独立端口={:?}, 备用 :{}={})",
-                    if chrome_ok { "已就绪" } else { "未检测到" },
-                    port_file.valid,
-                    port_file.stale,
-                    port_file.port,
-                    managed_remote,
-                    cfg.debug_port,
-                    debug_port_ws.is_some()
-                );
-                let relay_ver = relay_ping
-                    .as_ref()
-                    .and_then(|p| p["version"].as_str())
-                    .unwrap_or("-");
-                let relay_pid = relay_ping
-                    .as_ref()
-                    .and_then(|p| p["pid"].as_u64())
-                    .map_or_else(|| "-".to_string(), |pid| pid.to_string());
-                println!(
-                    "  本地中继   : {} ({}, 权限={}, 版本={}, pid={})",
-                    if relay_ok { "运行中" } else { "未运行" },
-                    cfg.relay_sock.display(),
-                    report["relay"]["socketMode"].as_str().unwrap_or("-"),
-                    relay_ver,
-                    relay_pid
-                );
-                if relay_ok && relay_ver != APP_VERSION {
-                    println!(
-                        "  警告       : 运行中的中继版本 ({relay_ver}) 与当前版本 ({APP_VERSION}) 不一致；空闲中继将在下次连接时自动更新"
-                    );
-                }
-                if let Some(st) = &relay_status {
-                    println!(
-                        "  当前会话   : 已连接={}, 当前标签页={}",
-                        st["connected"].as_bool().unwrap_or(false),
-                        st["activeTargetId"].as_str().unwrap_or("-")
-                    );
-                }
-                println!(
-                    "  面板文件   : {} ({}, {:.1} KiB)",
-                    if panel_ok { "已就绪" } else { "缺失" },
-                    cfg.panel_html.display(),
-                    panel_kib
-                );
-            }
-        }
+        return ExitCode::SUCCESS;
     }
 
+    let chrome_ok = report["chrome"]["reachable"].as_bool().unwrap_or(false);
+    let relay_ok = report["relay"]["alive"].as_bool().unwrap_or(false);
+    let panel_ok = report["panel"]["exists"].as_bool().unwrap_or(false);
+    let panel_kib = report["panel"]["bytes"].as_u64().unwrap_or(0) as f64 / 1024.0;
+    let relay_ver = relay_ping
+        .as_ref()
+        .and_then(|p| p["version"].as_str())
+        .unwrap_or("-");
+    let relay_pid = relay_ping
+        .as_ref()
+        .and_then(|p| p["pid"].as_u64())
+        .map_or_else(|| "-".to_string(), |pid| pid.to_string());
+    let sock_mode = report["relay"]["socketMode"].as_str().unwrap_or("-");
+
+    match lang {
+        Lang::En => {
+            println!("Remote Cast Doctor (v{APP_VERSION})");
+            println!(
+                "  Chrome     : {} (DevToolsActivePort valid={}, stale={}, port={:?}, separate={:?}, fallback :{}={})",
+                if chrome_ok { "READY" } else { "NOT FOUND" },
+                port_file.valid, port_file.stale, port_file.port, managed_remote, cfg.debug_port, debug_port_ws.is_some()
+            );
+            println!(
+                "  Relay Sock : {} ({}, mode={sock_mode}, version={relay_ver}, pid={relay_pid})",
+                if relay_ok { "ALIVE" } else { "STOPPED" },
+                cfg.relay_sock.display()
+            );
+            if relay_ok && relay_ver != APP_VERSION {
+                println!(
+                    "  WARNING    : Running relay version ({relay_ver}) differs from {APP_VERSION}; idle relay will recycle on next connection"
+                );
+            }
+            if let Some(st) = &relay_status {
+                println!(
+                    "  Session    : connected={}, activeTargetId={}",
+                    st["connected"].as_bool().unwrap_or(false),
+                    st["activeTargetId"].as_str().unwrap_or("-")
+                );
+            }
+            println!(
+                "  Panel HTML : {} ({}, {panel_kib:.1} KiB)",
+                if panel_ok { "READY" } else { "MISSING" },
+                cfg.panel_html.display()
+            );
+        }
+        Lang::ZhCn => {
+            println!("Remote Cast 诊断报告 (v{APP_VERSION})");
+            println!(
+                "  Chrome 调试: {} (DevToolsActivePort 有效={}, 过期={}, 端口={:?}, 独立端口={:?}, 备用 :{}={})",
+                if chrome_ok { "已就绪" } else { "未检测到" },
+                port_file.valid, port_file.stale, port_file.port, managed_remote, cfg.debug_port, debug_port_ws.is_some()
+            );
+            println!(
+                "  本地中继   : {} ({}, 权限={sock_mode}, 版本={relay_ver}, pid={relay_pid})",
+                if relay_ok { "运行中" } else { "未运行" },
+                cfg.relay_sock.display()
+            );
+            if relay_ok && relay_ver != APP_VERSION {
+                println!(
+                    "  警告       : 运行中的中继版本 ({relay_ver}) 与当前版本 ({APP_VERSION}) 不一致；空闲中继将在下次连接时自动更新"
+                );
+            }
+            if let Some(st) = &relay_status {
+                println!(
+                    "  当前会话   : 已连接={}, 当前标签页={}",
+                    st["connected"].as_bool().unwrap_or(false),
+                    st["activeTargetId"].as_str().unwrap_or("-")
+                );
+            }
+            println!(
+                "  面板文件   : {} ({}, {panel_kib:.1} KiB)",
+                if panel_ok { "已就绪" } else { "缺失" },
+                cfg.panel_html.display()
+            );
+        }
+    }
     ExitCode::SUCCESS
 }
 
@@ -222,7 +191,7 @@ fn doctor_report(
             "alive": relay_ping.is_some(),
             "versionMismatch": version_mismatch,
             "ping": ping,
-            "status": relay_status.map(mcp::server::stage_status_from_snapshot),
+            "status": relay_status.map(stage_status_from_snapshot),
         },
         "panel": {
             "exists": panel.is_some(),
@@ -266,24 +235,21 @@ fn main() -> ExitCode {
     }
 
     match args.first().map(String::as_str) {
-        Some("serve") => match mcp::server::run_stdio_server(&cfg) {
+        Some("serve") => match run_stdio_server(&cfg) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("[chrome-stream-mcp serve] fatal: {err}");
                 ExitCode::FAILURE
             }
         },
-        Some("relay") => match relay::daemon::run_relay_daemon(&cfg) {
+        Some("relay") => match run_relay_daemon(&cfg) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("[chrome-stream-mcp relay] fatal: {err}");
                 ExitCode::FAILURE
             }
         },
-        Some("doctor") => {
-            let as_json = args.iter().any(|a| a == "--json");
-            run_doctor(&cfg, as_json)
-        }
+        Some("doctor") => run_doctor(&cfg, args.iter().any(|a| a == "--json")),
         Some("--version") | Some("-V") => {
             println!("chrome-stream-mcp {APP_VERSION}");
             ExitCode::SUCCESS

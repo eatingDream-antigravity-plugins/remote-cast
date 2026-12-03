@@ -4,4 +4,8 @@ pub mod discovery;
 pub mod input;
 pub mod launcher;
 pub mod protocol;
+pub mod screenshot;
+pub mod session;
+pub mod snapshot;
 pub mod targets;
+pub mod wake;

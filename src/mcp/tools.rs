@@ -1,5 +1,6 @@
 use crate::i18n::{classify_error_code, current_lang, error_message, Lang};
-use crate::mcp::server::{stage_status_from_snapshot, SwrBootCache};
+pub use crate::mcp::schema::{is_app_only_tool, tool_definitions, APP_MIME, STAGE_URI};
+use crate::mcp::swr::{stage_status_from_snapshot, SwrBootCache};
 use crate::relay::ipc::RelayBackend;
 use crate::settings::SettingsStore;
 use crate::stream::dedup::{hash_frame_data, hash_tabs, is_target_gone_error};
@@ -8,8 +9,31 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const STAGE_URI: &str = "ui://chrome-stream-mcp/stage";
-pub const APP_MIME: &str = "text/html;profile=mcp-app";
+/// Tool call response carrying an optional out-of-band `Arc<str>` image data URL
+/// so `McpServer::run_stdio_loop` streams frames directly without cloning 150+ KiB
+/// strings into `serde_json::Value`.
+pub struct McpToolReply {
+    pub body: Value,
+    pub image_data_url: Option<Arc<str>>,
+}
+
+impl McpToolReply {
+    pub fn plain(body: Value) -> Self {
+        Self {
+            body,
+            image_data_url: None,
+        }
+    }
+
+    pub fn into_value(mut self) -> Value {
+        if let Some(img) = self.image_data_url {
+            if let Some(sc) = self.body.get_mut("structuredContent") {
+                sc["imageDataUrl"] = json!(img.as_ref());
+            }
+        }
+        self.body
+    }
+}
 
 pub fn attach_settings_snapshot(val: &mut Value, settings: Option<&Arc<SettingsStore>>) {
     attach_settings_snapshot_since(val, settings, 0);
@@ -26,13 +50,7 @@ pub fn attach_settings_snapshot_since(
     let Some(mut snap) = store.snapshot_since(known_gen) else {
         return;
     };
-    if let Some(snap_obj) = snap.as_object_mut() {
-        snap_obj.remove("settingsPath");
-    }
-    if let Some(settings_obj) = snap.get_mut("settings").and_then(Value::as_object_mut) {
-        settings_obj.remove("portFile");
-        settings_obj.remove("userDataDir");
-    }
+    redact_relay_payload(&mut snap);
     if let (Some(dst), Some(src)) = (val.as_object_mut(), snap.as_object()) {
         for (k, v) in src {
             dst.insert(k.clone(), v.clone());
@@ -47,7 +65,7 @@ pub fn redact_relay_payload(val: &mut Value) {
         if obj.contains_key("hostname") {
             obj.insert("hostname".to_string(), json!("localhost"));
         }
-        if let Some(pf) = obj.get_mut("portFile").and_then(|v| v.as_object_mut()) {
+        if let Some(pf) = obj.get_mut("portFile").and_then(Value::as_object_mut) {
             pf.remove("path");
             pf.remove("wsUrl");
         }
@@ -56,226 +74,6 @@ pub fn redact_relay_payload(val: &mut Value) {
             settings_obj.remove("userDataDir");
         }
     }
-}
-
-pub fn tool_definitions(include_app_only: bool) -> Value {
-    let mut tools = vec![
-        json!({
-            "name": "chrome_stream_stage",
-            "title": "Remote Cast",
-            "description": "Open the Remote Cast live browser stage to view and interactively control local Google Chrome tabs without auto-connecting.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            },
-            "_meta": {
-                "ui": {
-                    "resourceUri": STAGE_URI
-                },
-                "com.google.antigravity/ui": {
-                    "entrypoints": [
-                        { "type": "global", "title": "Remote Cast" },
-                        { "type": "aux_pane", "title": "Remote Cast" }
-                    ]
-                }
-            }
-        }),
-        json!({
-            "name": "chrome_stream_connect",
-            "title": "Connect Remote Cast",
-            "description": "Connect or verify the persistent local Chrome DevTools session and warm the active tab screencast.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "qualityPreset": { "type": "string", "enum": ["auto", "ultra", "low", "medium", "high"] },
-                    "rttMs": { "type": "number", "minimum": 0 },
-                    "mode": { "type": "string", "enum": ["auto", "personal", "remote"], "default": "auto" }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "chrome_stream_frame",
-            "title": "Poll Screencast Frame",
-            "description": "App-only tool: poll the active tab screencast frame, tab state, and modal JS dialog status without auto-dialing when disconnected.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "targetId": { "type": "string" },
-                    "sinceSeq": { "type": "integer", "minimum": 0 },
-                    "lastFrameHash": { "type": "string" },
-                    "if_hash": { "type": "string" },
-                    "ifHash": { "type": "string" },
-                    "knownTabsHash": { "type": "string" },
-                    "knownSettingsGen": { "type": "integer", "minimum": 0 },
-                    "qualityPreset": { "type": "string", "enum": ["auto", "ultra", "low", "medium", "high"] },
-                    "rttMs": { "type": "number", "minimum": 0 },
-                    "waitMs": { "type": "integer", "minimum": 0, "maximum": 1500 },
-                    "forceRefresh": { "type": "boolean" }
-                },
-                "additionalProperties": false
-            },
-            "_meta": {
-                "ui": {
-                    "visibility": ["app"]
-                }
-            }
-        }),
-        json!({
-            "name": "chrome_stream_input",
-            "title": "Dispatch Interactive Input Batch",
-            "description": "App-only tool: dispatch coalesced mouse, drag, wheel, touch, keyboard, shortcut, IME, dialog, navigation, and tab events.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "targetId": { "type": "string" },
-                    "targetEpoch": { "type": "integer", "minimum": 0 },
-                    "includeFrame": { "type": "boolean" },
-                    "sinceSeq": { "type": "integer", "minimum": 0 },
-                    "lastFrameHash": { "type": "string" },
-                    "knownTabsHash": { "type": "string" },
-                    "knownSettingsGen": { "type": "integer", "minimum": 0 },
-                    "qualityPreset": { "type": "string", "enum": ["auto", "ultra", "low", "medium", "high"] },
-                    "rttMs": { "type": "number", "minimum": 0 },
-                    "events": {
-                        "type": "array",
-                        "maxItems": 256,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "action": {
-                                    "type": "string",
-                                    "enum": [
-                                        "click",
-                                        "mousedown",
-                                        "mouseup",
-                                        "mousemove",
-                                        "scroll",
-                                        "type",
-                                        "key",
-                                        "dialog",
-                                        "navigate",
-                                        "back",
-                                        "forward",
-                                        "reload",
-                                        "switch_tab",
-                                        "new_tab",
-                                        "close_tab",
-                                        "pause",
-                                        "resume",
-                                        "disconnect"
-                                    ]
-                                },
-                                "targetId": { "type": "string" },
-                                "x": { "type": "number" },
-                                "y": { "type": "number" },
-                                "button": { "type": "string", "enum": ["left", "right", "middle", "none"] },
-                                "buttons": { "type": "integer", "minimum": 0, "maximum": 7 },
-                                "clickCount": { "type": "integer", "minimum": 1, "maximum": 3 },
-                                "modifiers": { "type": "integer", "minimum": 0, "maximum": 15 },
-                                "deltaX": { "type": "number" },
-                                "deltaY": { "type": "number" },
-                                "text": { "type": "string" },
-                                "pressEnter": { "type": "boolean" },
-                                "key": { "type": "string" },
-                                "repeat": { "type": "integer", "minimum": 1, "maximum": 20 },
-                                "url": { "type": "string" },
-                                "accept": { "type": "boolean" },
-                                "promptText": { "type": "string" }
-                            },
-                            "required": ["action"]
-                        }
-                    }
-                },
-                "required": ["events"],
-                "additionalProperties": false
-            },
-            "_meta": {
-                "ui": {
-                    "visibility": ["app"]
-                }
-            }
-        }),
-        json!({
-            "name": "chrome_stream_disconnect",
-            "title": "Disconnect Remote Cast",
-            "description": "Stop screencast streaming. Use mode=\"standby\" (recommended) to drop to 0 FPS while keeping Chrome's Allow permission warm, or mode=\"revoke\" (default) to close the debugging session.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "mode": { "type": "string", "enum": ["standby", "revoke"], "default": "revoke" }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "chrome_stream_launch",
-            "title": "Launch Separate Chrome",
-            "description": "App-only tool: open or reuse an isolated loopback Chrome profile without permission prompts and warm the active tab.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "qualityPreset": { "type": "string", "enum": ["auto", "ultra", "low", "medium", "high"] },
-                    "rttMs": { "type": "number", "minimum": 0 }
-                },
-                "additionalProperties": false
-            },
-            "_meta": {
-                "ui": {
-                    "visibility": ["app"]
-                }
-            }
-        }),
-        json!({
-            "name": "chrome_stream_config",
-            "title": "Configure Remote Cast",
-            "description": "App-only tool: read or atomically update Remote Cast settings.json preferences with live hot-reload.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["get", "update"] },
-                    "patch": {
-                        "type": "object",
-                        "properties": {
-                            "lang": { "type": ["string", "null"], "enum": ["auto", "en", "zh-CN", null] },
-                            "defaultQuality": { "type": ["string", "null"], "enum": ["auto", "ultra", "low", "medium", "high", null] },
-                            "defaultConnectMode": { "type": ["string", "null"], "enum": ["auto", "personal", "remote", null] },
-                            "bgPollIntervalSec": { "type": ["integer", "null"], "minimum": -1, "maximum": 300 },
-                            "idlePauseSec": { "type": ["integer", "null"], "minimum": 0, "maximum": 300 },
-                            "debugPort": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
-                            "remotePort": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
-                            "newTabUrl": { "type": ["string", "null"] },
-                            "portFile": { "type": ["string", "null"] },
-                            "userDataDir": { "type": ["string", "null"] },
-                            "wheelCoalesceMs": { "type": ["integer", "null"], "minimum": 20, "maximum": 500 },
-                            "theme": { "type": ["string", "null"], "enum": ["system", "light", "dark", null] },
-                            "lastHostTheme": { "type": ["string", "null"], "enum": ["light", "dark", null] }
-                        },
-                        "additionalProperties": false
-                    }
-                },
-                "required": ["action"],
-                "additionalProperties": false
-            },
-            "_meta": {
-                "ui": {
-                    "visibility": ["app"]
-                }
-            }
-        }),
-    ];
-    if !include_app_only {
-        tools.retain(|tool| {
-            tool.pointer("/_meta/ui/visibility")
-                .and_then(Value::as_array)
-                .is_none_or(|visibility| {
-                    !visibility.iter().any(|scope| scope == "app")
-                        || visibility.iter().any(|scope| scope == "model")
-                })
-        });
-    }
-    Value::Array(tools)
 }
 
 #[allow(dead_code)]
@@ -295,6 +93,16 @@ pub fn dispatch_tool_with_context(
     name: &str,
     args: Value,
 ) -> Value {
+    dispatch_tool_reply(relay, swr_cache, settings, name, args).into_value()
+}
+
+pub fn dispatch_tool_reply(
+    relay: &Arc<dyn RelayBackend>,
+    swr_cache: Option<&Arc<SwrBootCache>>,
+    settings: Option<&Arc<SettingsStore>>,
+    name: &str,
+    mut args: Value,
+) -> McpToolReply {
     let revoking = match name {
         "chrome_stream_disconnect" => args.get("mode").is_none_or(|mode| mode == "revoke"),
         "chrome_stream_input" => args["events"]
@@ -315,36 +123,41 @@ pub fn dispatch_tool_with_context(
     } else {
         0
     };
-    let mut args = args;
     if let Some(obj) = args.as_object_mut() {
         obj.remove("knownSettingsGen");
     }
+
     let mut out = match name {
-        "chrome_stream_stage" => handle_stage(relay, swr_cache),
-        "chrome_stream_connect" => handle_connect(relay, "connect", args, Duration::from_secs(70)),
+        "chrome_stream_stage" => McpToolReply::plain(handle_stage(relay, swr_cache)),
+        "chrome_stream_connect" => McpToolReply::plain(handle_connect(
+            relay,
+            "connect",
+            args,
+            Duration::from_secs(70),
+        )),
         "chrome_stream_frame" => handle_frame(relay, args),
         "chrome_stream_input" => handle_input(relay, args, revoking),
-        "chrome_stream_disconnect" => handle_disconnect(relay, args),
-        "chrome_stream_launch" | "chrome_stream_launch_remote" => {
-            handle_connect(relay, "launch_remote", args, Duration::from_secs(85))
-        }
-        "chrome_stream_config" => handle_config(settings, args),
-        _ => json!({
+        "chrome_stream_disconnect" => McpToolReply::plain(handle_disconnect(relay, args)),
+        "chrome_stream_launch" | "chrome_stream_launch_remote" => McpToolReply::plain(
+            handle_connect(relay, "launch_remote", args, Duration::from_secs(85)),
+        ),
+        "chrome_stream_config" => McpToolReply::plain(handle_config(settings, args)),
+        _ => McpToolReply::plain(json!({
             "isError": true,
             "content": [{ "type": "text", "text": format!("Unknown tool: {name}") }]
-        }),
+        })),
     };
 
     let compact_unchanged = name == "chrome_stream_frame"
-        && out.pointer("/structuredContent/unchanged") == Some(&json!(true))
-        && out.pointer("/structuredContent/connected").is_none();
-    if let Some(sc) = out.get_mut("structuredContent") {
+        && out.body.pointer("/structuredContent/unchanged") == Some(&json!(true))
+        && out.body.pointer("/structuredContent/connected").is_none();
+    if let Some(sc) = out.body.get_mut("structuredContent") {
         redact_relay_payload(sc);
         if name != "chrome_stream_config" && !compact_unchanged {
             attach_settings_snapshot_since(sc, settings, known_settings_gen);
         }
     }
-    let sc = out.get("structuredContent");
+    let sc = out.body.get("structuredContent");
     if let Some((cache, generation)) = swr_cache.zip(generation) {
         if revoking {
             cache.finish_revoke(sc.filter(|sc| sc["ok"] == true && sc["connected"] == false));
@@ -353,7 +166,11 @@ pub fn dispatch_tool_with_context(
             && !compact_unchanged
         {
             if let Some(sc) = sc.filter(|sc| sc["unconfirmed"] != true) {
-                cache.update_from_tool_result(generation, sc);
+                cache.update_from_tool_result_with_image(
+                    generation,
+                    sc,
+                    out.image_data_url.as_ref(),
+                );
             }
         }
     }
@@ -381,10 +198,7 @@ fn handle_config(settings: Option<&Arc<SettingsStore>>, args: Value) -> Value {
                 Lang::En => "Loaded settings.",
                 Lang::ZhCn => "已读取设置。",
             };
-            json!({
-                "content": [{ "type": "text", "text": text }],
-                "structuredContent": snap
-            })
+            json!({ "content": [{ "type": "text", "text": text }], "structuredContent": snap })
         }
         "update" => {
             let patch = args.get("patch").cloned().unwrap_or_else(|| json!({}));
@@ -397,10 +211,7 @@ fn handle_config(settings: Option<&Arc<SettingsStore>>, args: Value) -> Value {
                         Lang::En => "Settings saved.",
                         Lang::ZhCn => "设置已保存。",
                     };
-                    json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "structuredContent": snap
-                    })
+                    json!({ "content": [{ "type": "text", "text": text }], "structuredContent": snap })
                 }
                 Err(err) => {
                     let code = sanitized_config_error_code(&err);
@@ -477,7 +288,7 @@ fn handle_stage(relay: &Arc<dyn RelayBackend>, swr_cache: Option<&Arc<SwrBootCac
 
     let connected = status
         .get("connected")
-        .and_then(|v| v.as_bool())
+        .and_then(Value::as_bool)
         .unwrap_or(false);
     if connected && swr_cache.is_none() {
         let r = Arc::clone(relay);
@@ -487,34 +298,18 @@ fn handle_stage(relay: &Arc<dyn RelayBackend>, swr_cache: Option<&Arc<SwrBootCac
     }
     let port_ready = status
         .pointer("/portFile/valid")
-        .and_then(|v| v.as_bool())
+        .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let text = match lang {
-        Lang::En => {
-            if connected {
-                "Remote Cast: connected.".to_string()
-            } else if port_ready {
-                "Remote Cast: disconnected · Chrome ready.".to_string()
-            } else {
-                "Remote Cast: disconnected · Chrome not found.".to_string()
-            }
-        }
-        Lang::ZhCn => {
-            if connected {
-                "Remote Cast：已连接。".to_string()
-            } else if port_ready {
-                "Remote Cast：未连接 · Chrome 已就绪。".to_string()
-            } else {
-                "Remote Cast：未连接 · 未发现 Chrome。".to_string()
-            }
-        }
+    let text = match (lang, connected, port_ready) {
+        (Lang::En, true, _) => "Remote Cast: connected.",
+        (Lang::En, false, true) => "Remote Cast: disconnected · Chrome ready.",
+        (Lang::En, false, false) => "Remote Cast: disconnected · Chrome not found.",
+        (Lang::ZhCn, true, _) => "Remote Cast：已连接。",
+        (Lang::ZhCn, false, true) => "Remote Cast：未连接 · Chrome 已就绪。",
+        (Lang::ZhCn, false, false) => "Remote Cast：未连接 · 未发现 Chrome。",
     };
-
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "structuredContent": status
-    })
+    json!({ "content": [{ "type": "text", "text": text }], "structuredContent": status })
 }
 
 fn handle_connect(
@@ -529,40 +324,30 @@ fn handle_connect(
             res["locale"] = json!(lang.as_str());
             let count = res
                 .get("tabs")
-                .and_then(|v| v.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
             let text = match lang {
-                Lang::En => {
-                    if count == 1 {
-                        "Connected to Chrome (1 tab).".to_string()
-                    } else {
-                        format!("Connected to Chrome ({count} tabs).")
-                    }
-                }
+                Lang::En if count == 1 => "Connected to Chrome (1 tab).".to_string(),
+                Lang::En => format!("Connected to Chrome ({count} tabs)."),
                 Lang::ZhCn => format!("已连接 Chrome（{count} 个标签页）。"),
             };
-            json!({
-                "content": [{ "type": "text", "text": text }],
-                "structuredContent": res
-            })
+            json!({ "content": [{ "type": "text", "text": text }], "structuredContent": res })
         }
         Err(err) => {
             let st = safe_status(relay);
             let connected = st
                 .get("connected")
-                .and_then(|v| v.as_bool())
+                .and_then(Value::as_bool)
                 .unwrap_or(false);
             let code = classify_error_code(&err);
             let msg = error_message(code, lang);
-            let cancelled = code == "connect_cancelled";
             json!({
                 "isError": false,
                 "content": [{ "type": "text", "text": msg }],
                 "structuredContent": {
                     "ok": false,
                     "connected": connected,
-                    "cancelled": cancelled,
+                    "cancelled": code == "connect_cancelled",
                     "connectionMode": st.get("connectionMode").cloned().unwrap_or(Value::Null),
                     "remotePort": st.get("remotePort").cloned().unwrap_or(Value::Null),
                     "locale": lang.as_str(),
@@ -575,34 +360,35 @@ fn handle_connect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn normalize_frame(
     mut frame: Value,
+    ext_img: &mut Option<Arc<str>>,
     req_target_id: Option<&str>,
     last_frame_hash: &str,
     known_tabs_hash: &str,
     profile_name: &str,
     elapsed_ms: u64,
 ) -> Value {
-    let img_url = frame
-        .get("imageDataUrl")
-        .and_then(|v| v.as_str())
+    let img_url = ext_img
+        .as_deref()
+        .or_else(|| frame.get("imageDataUrl").and_then(Value::as_str))
         .unwrap_or("");
     let frame_hash = frame
         .get("frameHash")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(String::from)
         .unwrap_or_else(|| hash_frame_data(img_url));
 
     let active_tid = frame
         .get("activeTargetId")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("");
     let changed = frame
         .get("changed")
-        .and_then(|v| v.as_bool())
+        .and_then(Value::as_bool)
         .unwrap_or(false);
-
     let same_frame = !img_url.is_empty()
         && !last_frame_hash.is_empty()
         && frame_hash == last_frame_hash
@@ -611,6 +397,7 @@ fn normalize_frame(
     frame["changed"] = json!(changed);
     frame["unchanged"] = json!(!changed);
     if !changed {
+        *ext_img = None;
         if frame["crisp"] == true {
             frame["imageDataUrl"] = json!("");
         } else if let Some(object) = frame.as_object_mut() {
@@ -621,7 +408,7 @@ fn normalize_frame(
 
     let tabs_hash = frame
         .get("tabsHash")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(String::from)
         .unwrap_or_else(|| {
@@ -631,7 +418,6 @@ fn normalize_frame(
                 .map(|t| hash_tabs(&t))
                 .unwrap_or_default()
         });
-
     if !known_tabs_hash.is_empty() && !tabs_hash.is_empty() && known_tabs_hash == tabs_hash {
         if let Some(obj) = frame.as_object_mut() {
             obj.remove("tabs");
@@ -644,52 +430,52 @@ fn normalize_frame(
     }
     if frame
         .get("qualityApplied")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .is_none()
     {
         frame["qualityApplied"] = json!(profile_name);
     }
-    if frame.get("serverMs").and_then(|v| v.as_u64()).is_none() {
+    if frame.get("serverMs").and_then(Value::as_u64).is_none() {
         frame["serverMs"] = json!(elapsed_ms);
     }
     frame
 }
 
-fn handle_frame(relay: &Arc<dyn RelayBackend>, args: Value) -> Value {
+fn handle_frame(relay: &Arc<dyn RelayBackend>, args: Value) -> McpToolReply {
     let t_start = Instant::now();
     let req_target_id = args
         .get("targetId")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .map(String::from);
-    let since_seq = args.get("sinceSeq").and_then(|v| v.as_u64()).unwrap_or(0);
+    let since_seq = args.get("sinceSeq").and_then(Value::as_u64).unwrap_or(0);
     let has_if_hash = ["if_hash", "ifHash"].iter().any(|k| {
         args.get(*k)
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty())
     });
     let last_hash = ["lastFrameHash", "if_hash", "ifHash"]
         .iter()
         .find_map(|k| {
             args.get(*k)
-                .and_then(|v| v.as_str())
+                .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or("")
         .to_string();
     let known_tabs_hash = args
         .get("knownTabsHash")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
     let q_preset = args
         .get("qualityPreset")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("auto");
-    let rtt_ms = args.get("rttMs").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let wait_ms = args.get("waitMs").and_then(|v| v.as_u64()).unwrap_or(350);
+    let rtt_ms = args.get("rttMs").and_then(Value::as_f64).unwrap_or(0.0);
+    let wait_ms = args.get("waitMs").and_then(Value::as_u64).unwrap_or(350);
     let force_refresh = args
         .get("forceRefresh")
-        .and_then(|v| v.as_bool())
+        .and_then(Value::as_bool)
         .unwrap_or(false);
 
     let profile = resolve_profile(q_preset, rtt_ms);
@@ -704,10 +490,12 @@ fn handle_frame(relay: &Arc<dyn RelayBackend>, args: Value) -> Value {
         "forceRefresh": force_refresh,
     });
 
-    match relay.call("poll_frame", relay_args, Duration::from_secs(70)) {
-        Ok(frame) => {
+    match relay.call_reply("poll_frame", relay_args, Duration::from_secs(70)) {
+        Ok(reply) => {
+            let (frame, mut ext_img) = reply.split();
             let norm = normalize_frame(
                 frame,
+                &mut ext_img,
                 req_target_id.as_deref(),
                 &last_hash,
                 &known_tabs_hash,
@@ -735,6 +523,7 @@ fn handle_frame(relay: &Arc<dyn RelayBackend>, args: Value) -> Value {
                 && ((has_if_hash && known_tabs_hash.is_empty())
                     || (norm.get("tabs").is_none() && target_matches));
             let sc = if can_compact {
+                ext_img = None;
                 json!({
                     "unchanged": true,
                     "changed": false,
@@ -744,24 +533,22 @@ fn handle_frame(relay: &Arc<dyn RelayBackend>, args: Value) -> Value {
             } else {
                 norm
             };
-            let label = if sc.get("changed").and_then(|v| v.as_bool()) == Some(true) {
+            let label = if sc["changed"] == true {
                 format!("Frame #{}", sc["seq"].as_u64().unwrap_or(0))
             } else {
                 "No change".to_string()
             };
-            json!({
-                "content": [{ "type": "text", "text": label }],
-                "structuredContent": sc
-            })
+            McpToolReply {
+                body: json!({ "content": [{ "type": "text", "text": label }], "structuredContent": sc }),
+                image_data_url: ext_img,
+            }
         }
         Err(err) => {
             let st = safe_status(relay);
             let still_connected = st
                 .get("connected")
-                .and_then(|v| v.as_bool())
+                .and_then(Value::as_bool)
                 .unwrap_or(false);
-
-            // Auto-recover transparently when a target vanished while browser WS stays open!
             if still_connected && is_target_gone_error(&err, None) {
                 let retry_args = json!({
                     "sinceSeq": 0,
@@ -772,22 +559,25 @@ fn handle_frame(relay: &Arc<dyn RelayBackend>, args: Value) -> Value {
                     "waitMs": 0,
                     "forceRefresh": true,
                 });
-                if let Ok(mut recovered) =
-                    relay.call("poll_frame", retry_args, Duration::from_secs(30))
+                if let Ok(reply) =
+                    relay.call_reply("poll_frame", retry_args, Duration::from_secs(30))
                 {
+                    let (mut recovered, mut ext_img) = reply.split();
                     recovered["recovered"] = json!(true);
                     let norm = normalize_frame(
                         recovered,
+                        &mut ext_img,
                         None,
                         "",
                         "",
                         profile.name,
                         t_start.elapsed().as_millis() as u64,
                     );
-                    return json!({
-                        "content": [{ "type": "text", "text": format!("Recovered frame #{}", norm["seq"].as_u64().unwrap_or(0)) }],
-                        "structuredContent": norm
-                    });
+                    let label = format!("Recovered frame #{}", norm["seq"].as_u64().unwrap_or(0));
+                    return McpToolReply {
+                        body: json!({ "content": [{ "type": "text", "text": label }], "structuredContent": norm }),
+                        image_data_url: ext_img,
+                    };
                 }
             }
 
@@ -798,7 +588,7 @@ fn handle_frame(relay: &Arc<dyn RelayBackend>, args: Value) -> Value {
             };
             let live = post
                 .get("connected")
-                .and_then(|v| v.as_bool())
+                .and_then(Value::as_bool)
                 .unwrap_or(false);
             let lang = current_lang();
             let code = classify_error_code(&err);
@@ -821,16 +611,16 @@ fn handle_frame(relay: &Arc<dyn RelayBackend>, args: Value) -> Value {
             if !live {
                 sc["tabs"] = json!([]);
             }
-            json!({
+            McpToolReply::plain(json!({
                 "isError": false,
                 "content": [{ "type": "text", "text": msg }],
                 "structuredContent": sc
-            })
+            }))
         }
     }
 }
 
-fn handle_input(relay: &Arc<dyn RelayBackend>, args: Value, revoking: bool) -> Value {
+fn handle_input(relay: &Arc<dyn RelayBackend>, args: Value, revoking: bool) -> McpToolReply {
     let t_start = Instant::now();
     let include_frame = args
         .get("includeFrame")
@@ -858,15 +648,17 @@ fn handle_input(relay: &Arc<dyn RelayBackend>, args: Value, revoking: bool) -> V
     let rtt_ms = args.get("rttMs").and_then(Value::as_f64).unwrap_or(0.0);
     let profile = resolve_profile(&q_preset, rtt_ms);
 
-    match relay.call("input", args, Duration::from_secs(30)) {
-        Ok(mut res) => {
+    match relay.call_reply("input", args, Duration::from_secs(30)) {
+        Ok(reply) => {
+            let (mut res, mut ext_img) = reply.split();
             if revoking && (res["ok"] != true || res["connected"] != false) {
-                return unconfirmed_control(current_lang(), "unconfirmed");
+                return McpToolReply::plain(unconfirmed_control(current_lang(), "unconfirmed"));
             }
             let elapsed_ms = t_start.elapsed().as_millis() as u64;
             if include_frame && res["ok"] == true && res.get("changed").is_some() {
                 res = normalize_frame(
                     res,
+                    &mut ext_img,
                     req_target_id.as_deref(),
                     &last_hash,
                     &known_tabs_hash,
@@ -875,24 +667,25 @@ fn handle_input(relay: &Arc<dyn RelayBackend>, args: Value, revoking: bool) -> V
                 );
                 res["ok"] = json!(true);
             }
-            if res.get("serverMs").and_then(|v| v.as_u64()).is_none() {
+            if res.get("serverMs").and_then(Value::as_u64).is_none() {
                 res["serverMs"] = json!(elapsed_ms);
             }
             let label = res.get("error").and_then(Value::as_str).unwrap_or("ok");
-            json!({
-                "content": [{ "type": "text", "text": label }],
-                "structuredContent": res
-            })
+            McpToolReply {
+                body: json!({ "content": [{ "type": "text", "text": label }], "structuredContent": res }),
+                image_data_url: ext_img,
+            }
         }
-        Err(err) if revoking => {
-            unconfirmed_control(current_lang(), sanitized_control_code("input", &err))
-        }
+        Err(err) if revoking => McpToolReply::plain(unconfirmed_control(
+            current_lang(),
+            sanitized_control_code("input", &err),
+        )),
         Err(err) => {
             let lang = current_lang();
             let st = safe_status(relay);
             let live = st
                 .get("connected")
-                .and_then(|v| v.as_bool())
+                .and_then(Value::as_bool)
                 .unwrap_or(false);
             if live && is_target_gone_error(&err, None) {
                 let rec = relay
@@ -902,8 +695,10 @@ fn handle_input(relay: &Arc<dyn RelayBackend>, args: Value, revoking: bool) -> V
                         Duration::from_secs(15),
                     )
                     .ok();
+                let field =
+                    |k: &str, fb: Value| rec.as_ref().and_then(|r| r.get(k)).cloned().unwrap_or(fb);
                 let msg = error_message("tab_changed", lang);
-                return json!({
+                return McpToolReply::plain(json!({
                     "isError": false,
                     "content": [{ "type": "text", "text": msg }],
                     "structuredContent": {
@@ -914,22 +709,22 @@ fn handle_input(relay: &Arc<dyn RelayBackend>, args: Value, revoking: bool) -> V
                         "connected": true,
                         "errorCode": "tab_changed",
                         "error": msg,
-                        "activeTargetId": rec.as_ref().and_then(|r| r.get("activeTargetId")).cloned().unwrap_or_else(|| st.get("activeTargetId").cloned().unwrap_or(Value::Null)),
-                        "dialog": rec.as_ref().and_then(|r| r.get("dialog")).cloned().unwrap_or(Value::Null),
-                        "epoch": rec.as_ref().and_then(|r| r.get("epoch")).cloned().unwrap_or(Value::Null),
-                        "pauseEpoch": rec.as_ref().and_then(|r| r.get("pauseEpoch")).cloned().unwrap_or_else(|| st.get("pauseEpoch").cloned().unwrap_or(json!(0))),
-                        "paused": rec.as_ref().and_then(|r| r.get("paused")).cloned().unwrap_or_else(|| st.get("paused").cloned().unwrap_or(json!(false))),
-                        "tabs": rec.as_ref().and_then(|r| r.get("tabs")).cloned().unwrap_or(Value::Null),
-                        "tabsHash": rec.as_ref().and_then(|r| r.get("tabsHash")).cloned().unwrap_or(Value::Null),
-                        "seq": rec.as_ref().and_then(|r| r.get("seq")).cloned().unwrap_or(json!(0)),
+                        "activeTargetId": field("activeTargetId", st.get("activeTargetId").cloned().unwrap_or(Value::Null)),
+                        "dialog": field("dialog", Value::Null),
+                        "epoch": field("epoch", Value::Null),
+                        "pauseEpoch": field("pauseEpoch", st.get("pauseEpoch").cloned().unwrap_or(json!(0))),
+                        "paused": field("paused", st.get("paused").cloned().unwrap_or(json!(false))),
+                        "tabs": field("tabs", Value::Null),
+                        "tabsHash": field("tabsHash", Value::Null),
+                        "seq": field("seq", json!(0)),
                         "portFile": st.get("portFile").cloned().unwrap_or(Value::Null),
                         "serverMs": t_start.elapsed().as_millis() as u64,
                     }
-                });
+                }));
             }
             let code = classify_error_code(&err);
             let msg = error_message(code, lang);
-            json!({
+            McpToolReply::plain(json!({
                 "isError": false,
                 "content": [{ "type": "text", "text": msg }],
                 "structuredContent": {
@@ -941,7 +736,7 @@ fn handle_input(relay: &Arc<dyn RelayBackend>, args: Value, revoking: bool) -> V
                     "portFile": st.get("portFile").cloned().unwrap_or(Value::Null),
                     "serverMs": t_start.elapsed().as_millis() as u64,
                 }
-            })
+            }))
         }
     }
 }
@@ -958,7 +753,6 @@ fn handle_disconnect(relay: &Arc<dyn RelayBackend>, args: Value) -> Value {
             })
         }
     };
-    // Older relays implement pause and interpret disconnect as an unconditional revoke.
     let method = if standby { "pause" } else { "disconnect" };
     let mut res = match relay.call(method, json!({}), Duration::from_secs(10)) {
         Ok(res) if res.is_object() => res,
@@ -986,10 +780,7 @@ fn handle_disconnect(relay: &Arc<dyn RelayBackend>, args: Value) -> Value {
     if standby {
         res["ok"] = json!(standby_active);
     }
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "structuredContent": res
-    })
+    json!({ "content": [{ "type": "text", "text": text }], "structuredContent": res })
 }
 
 fn unconfirmed_control(lang: Lang, code: &'static str) -> Value {
@@ -1024,7 +815,6 @@ fn sanitized_config_error_code(err: &str) -> &'static str {
     }
 }
 
-// Relay errors can contain local paths and WebSocket tokens, including on older versions.
 fn sanitized_control_code(method: &str, err: &str) -> &'static str {
     if err == format!("Relay timeout on {method}") {
         "timeout"
@@ -1372,7 +1162,6 @@ mod tests {
         let store = SettingsStore::new(dir.clone());
         let relay: Arc<dyn RelayBackend> = Arc::new(PiggyRelay);
 
-        // First call without knownSettingsGen includes initial settings + settingsGen
         let first = dispatch_tool_with_context(
             &relay,
             None,
@@ -1389,14 +1178,10 @@ mod tests {
         assert_eq!(sc1["ok"], true);
         assert_eq!(sc1["changed"], true);
         assert_eq!(sc1["imageDataUrl"], "data:image/jpeg;base64,QUFB");
-        assert!(
-            sc1.get("tabs").is_none(),
-            "matching knownTabsHash must elide tabs"
-        );
+        assert!(sc1.get("tabs").is_none());
         let gen1 = sc1["settingsGen"].as_u64().unwrap();
         assert!(sc1.get("settings").is_some());
 
-        // Subsequent call with matching knownSettingsGen & lastFrameHash elides BOTH settings & imageDataUrl
         let second = dispatch_tool_with_context(
             &relay,
             None,
@@ -1416,12 +1201,8 @@ mod tests {
         assert_eq!(sc2["changed"], false);
         assert_eq!(sc2["unchanged"], true);
         assert!(sc2.get("imageDataUrl").is_none());
-        assert!(
-            sc2.get("settings").is_none(),
-            "matching knownSettingsGen must omit redundant settings JSON"
-        );
+        assert!(sc2.get("settings").is_none());
 
-        // Updating settings bumps settingsGen so next call with old gen1 receives fresh settings
         store.update_patch(json!({ "idlePauseSec": 30 })).unwrap();
         let third = dispatch_tool_with_context(
             &relay,

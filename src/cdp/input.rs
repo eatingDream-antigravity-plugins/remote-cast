@@ -1,4 +1,4 @@
-use crate::cdp::client::{CdpClient, CdpError, InputBatchParams, CMD_TIMEOUT};
+use crate::cdp::client::{CdpClient, CdpError, FrameReply, InputBatchParams, CMD_TIMEOUT};
 use crate::cdp::targets::is_valid_target_id;
 use crate::i18n::current_lang;
 use crate::stream::dedup::{hash_tabs, normalize_url};
@@ -14,11 +14,18 @@ pub const MAX_INPUT_BATCH_EVENTS: usize = 256;
 pub struct InputDispatcher;
 
 impl InputDispatcher {
-    /// Dispatches batched input/tab/dialog events WITHOUT ever auto-dialing Chrome when disconnected.
     pub fn dispatch_batch(
         client: &Arc<CdpClient>,
         params: InputBatchParams,
     ) -> Result<Value, CdpError> {
+        Self::dispatch_batch_reply(client, params).map(FrameReply::into_value)
+    }
+
+    /// Dispatches batched input/tab/dialog events WITHOUT ever auto-dialing Chrome when disconnected.
+    pub fn dispatch_batch_reply(
+        client: &Arc<CdpClient>,
+        params: InputBatchParams,
+    ) -> Result<FrameReply, CdpError> {
         let t_start = Instant::now();
         if params.events.len() > MAX_INPUT_BATCH_EVENTS {
             return Err(CdpError::new(format!(
@@ -27,9 +34,9 @@ impl InputDispatcher {
         }
         if !client.is_connected() {
             if params.events.iter().any(|ev| ev.action == "disconnect") {
-                return Ok(Self::disconnect(client, t_start));
+                return Ok(FrameReply::meta_only(Self::disconnect(client, t_start)));
             }
-            return Ok(json!({
+            return Ok(FrameReply::meta_only(json!({
                 "ok": false,
                 "connected": false,
                 "paused": false,
@@ -38,7 +45,7 @@ impl InputDispatcher {
                 "portFile": client.public_port_file(),
                 "locale": current_lang().as_str(),
                 "serverMs": t_start.elapsed().as_millis() as u64,
-            }));
+            })));
         }
 
         let has_disconnect = params.events.iter().any(|ev| ev.action == "disconnect");
@@ -46,7 +53,7 @@ impl InputDispatcher {
             if has_disconnect {
                 res["unconfirmed"] = json!(true);
             }
-            Ok(res)
+            Ok(FrameReply::meta_only(res))
         };
         let pre_input_seq = {
             let mut cap = client.capture.lock().unwrap();
@@ -72,9 +79,8 @@ impl InputDispatcher {
                 continue;
             }
             if action == "disconnect" {
-                return Ok(Self::disconnect(client, t_start));
+                return Ok(FrameReply::meta_only(Self::disconnect(client, t_start)));
             }
-
             if action == "pause" {
                 client.capture.lock().unwrap().mark_poll();
                 client.pause();
@@ -88,7 +94,6 @@ impl InputDispatcher {
                     "serverMs": t_start.elapsed().as_millis() as u64,
                 }));
             }
-
             if matches!(action, "resume" | "new_tab" | "switch_tab") {
                 was_idle_paused |= client.capture.lock().unwrap().notify_activity();
             }
@@ -96,13 +101,11 @@ impl InputDispatcher {
                 client.resume();
                 continue;
             }
-
             if action == "new_tab" {
                 Self::open_tab(client, ev.url.as_deref())?;
                 tab_mutated = true;
                 continue;
             }
-
             if action == "close_tab" {
                 let tid = ev.target_id.as_deref().or(params.target_id.as_deref());
                 let mut res = client.close_tab(tid, batch_epoch, None)?;
@@ -110,61 +113,25 @@ impl InputDispatcher {
                     res["serverMs"] = json!(t_start.elapsed().as_millis() as u64);
                     return early_before_disconnect(res);
                 }
-                if let Some(arr) = res.get("tabs") {
-                    if let Ok(parsed) = serde_json::from_value::<Vec<TabInfo>>(arr.clone()) {
-                        latest_tabs = Some(parsed);
-                    }
+                if let Some(parsed) = res
+                    .get("tabs")
+                    .and_then(|arr| serde_json::from_value::<Vec<TabInfo>>(arr.clone()).ok())
+                {
+                    latest_tabs = Some(parsed);
                 }
                 tab_mutated = true;
                 continue;
             }
-
             if action == "switch_tab" {
                 let req = ev.target_id.as_deref().or(params.target_id.as_deref());
-                let cur_tabs = client.list_tabs(false)?;
-                let active = client.active_target_id();
-                let chosen = req
-                    .and_then(|id| cur_tabs.iter().find(|tab| tab.target_id == id))
-                    .or_else(|| {
-                        cur_tabs
-                            .iter()
-                            .find(|tab| Some(tab.target_id.as_str()) == active.as_deref())
-                    })
-                    .or_else(|| cur_tabs.first());
-                let Some(tid) = chosen.map(|tab| tab.target_id.as_str()) else {
-                    client.stop_screencast();
-                    client.tabs.lock().unwrap().clear_no_tabs();
-                    client.capture.lock().unwrap().clear_latest_frame();
-                    latest_tabs = Some(cur_tabs);
-                    tab_mutated = true;
-                    continue;
-                };
-                // Switch focus inside Chrome via session attach + Emulation.setFocusEmulationEnabled
-                // instead of Target.activateTarget, which raises Chrome and steals macOS focus.
-                match client.attach(tid) {
-                    Ok(_) => {
-                        client.tabs.lock().unwrap().set_active_target(tid, true);
-                        client.sync_focus_emulation(Some(tid));
-                        client.capture.lock().unwrap().clear_latest_frame();
-                        tab_mutated = true;
-                    }
-                    Err(err) if err.is_target_gone() && client.is_connected() => {
-                        client.handle_target_gone(tid, true);
-                        let (fb_tid, fb_tabs) = client.resolve_target_id(None, true, true)?;
-                        if let Some(fb) = fb_tid {
-                            if client.attach(&fb).is_ok() {
-                                client.sync_focus_emulation(Some(&fb));
-                            }
-                        }
-                        latest_tabs = Some(fb_tabs);
-                        recovered = true;
-                        tab_mutated = true;
-                    }
-                    Err(err) => return Err(err),
+                let (tabs_out, rec) = Self::switch_tab(client, req)?;
+                if let Some(t) = tabs_out {
+                    latest_tabs = Some(t);
                 }
+                recovered |= rec;
+                tab_mutated = true;
                 continue;
             }
-
             if !matches!(
                 action,
                 "click"
@@ -193,10 +160,8 @@ impl InputDispatcher {
                 ));
             }
             let bound_target = params.target_id.as_deref().or(batch_target.as_deref());
-            if let (Some(event_target), Some(bound_target)) =
-                (ev.target_id.as_deref(), bound_target)
-            {
-                if event_target != bound_target {
+            if let (Some(et), Some(bt)) = (ev.target_id.as_deref(), bound_target) {
+                if et != bt {
                     return early_before_disconnect(Self::stale_target(
                         client,
                         "The event target differs from the batch target",
@@ -260,262 +225,7 @@ impl InputDispatcher {
                 return early_before_disconnect(Self::stale_target(client, reason, t_start));
             }
             was_idle_paused |= client.capture.lock().unwrap().begin_input();
-
-            let step_res: Result<(), CdpError> = (|| {
-                let mods = ev.modifiers.unwrap_or(0).clamp(0, 15);
-
-                match action {
-                    "dialog" => {
-                        let accept = ev.accept.unwrap_or(true);
-                        let mut dlg_params = json!({ "accept": accept });
-                        if let Some(pt) = ev.prompt_text.as_deref().or(ev.text.as_deref()) {
-                            dlg_params["promptText"] = json!(pt);
-                        }
-                        let res = client.send_cdp(
-                            "Page.handleJavaScriptDialog",
-                            dlg_params,
-                            Some(&sid),
-                            Duration::from_secs(5),
-                        );
-                        client.tabs.lock().unwrap().clear_dialog(&tid);
-                        if let Err(err) = res {
-                            if !err.message.to_ascii_lowercase().contains("no dialog") {
-                                return Err(err);
-                            }
-                        }
-                    }
-                    "mousemove" => {
-                        let mx = ev.x.unwrap_or(0.0).max(0.0).round() as i64;
-                        let my = ev.y.unwrap_or(0.0).max(0.0).round() as i64;
-                        let btns = ev.buttons.unwrap_or(0);
-                        let btn = match ev.button.as_deref() {
-                            Some("left") => "left",
-                            Some("right") => "right",
-                            Some("middle") => "middle",
-                            _ if btns & 1 != 0 => "left",
-                            _ if btns & 2 != 0 => "right",
-                            _ if btns & 4 != 0 => "middle",
-                            _ => "none",
-                        };
-                        client.send_cdp(
-                            "Input.dispatchMouseEvent",
-                            json!({
-                                "type": "mouseMoved",
-                                "x": mx,
-                                "y": my,
-                                "button": btn,
-                                "buttons": btns,
-                                "modifiers": mods,
-                            }),
-                            Some(&sid),
-                            CMD_TIMEOUT,
-                        )?;
-                    }
-                    "mousedown" => {
-                        let cx = ev.x.unwrap_or(0.0).max(0.0).round() as i64;
-                        let cy = ev.y.unwrap_or(0.0).max(0.0).round() as i64;
-                        let (btn, default_mask) = mouse_button_and_mask(ev.button.as_deref());
-                        let btns = ev.buttons.unwrap_or(default_mask);
-                        let count = ev.click_count.unwrap_or(1).clamp(1, 3);
-                        client.send_cdp(
-                            "Input.dispatchMouseEvent",
-                            json!({
-                                "type": "mousePressed",
-                                "x": cx,
-                                "y": cy,
-                                "button": btn,
-                                "buttons": btns,
-                                "clickCount": count,
-                                "modifiers": mods,
-                            }),
-                            Some(&sid),
-                            CMD_TIMEOUT,
-                        )?;
-                    }
-                    "mouseup" => {
-                        let cx = ev.x.unwrap_or(0.0).max(0.0).round() as i64;
-                        let cy = ev.y.unwrap_or(0.0).max(0.0).round() as i64;
-                        let (btn, _) = mouse_button_and_mask(ev.button.as_deref());
-                        let btns = ev.buttons.unwrap_or(0);
-                        let count = ev.click_count.unwrap_or(1).clamp(1, 3);
-                        client.send_cdp(
-                            "Input.dispatchMouseEvent",
-                            json!({
-                                "type": "mouseReleased",
-                                "x": cx,
-                                "y": cy,
-                                "button": btn,
-                                "buttons": btns,
-                                "clickCount": count,
-                                "modifiers": mods,
-                            }),
-                            Some(&sid),
-                            CMD_TIMEOUT,
-                        )?;
-                    }
-                    "click" => {
-                        let cx = ev.x.unwrap_or(0.0).max(0.0).round() as i64;
-                        let cy = ev.y.unwrap_or(0.0).max(0.0).round() as i64;
-                        let (btn, mask) = mouse_button_and_mask(ev.button.as_deref());
-                        let count = ev.click_count.unwrap_or(1).clamp(1, 3);
-                        client.send_cdp(
-                            "Input.dispatchMouseEvent",
-                            json!({
-                                "type": "mouseMoved",
-                                "x": cx,
-                                "y": cy,
-                                "button": "none",
-                                "buttons": 0,
-                                "modifiers": mods,
-                            }),
-                            Some(&sid),
-                            CMD_TIMEOUT,
-                        )?;
-                        client.send_cdp(
-                            "Input.dispatchMouseEvent",
-                            json!({
-                                "type": "mousePressed",
-                                "x": cx,
-                                "y": cy,
-                                "button": btn,
-                                "buttons": mask,
-                                "clickCount": count,
-                                "modifiers": mods,
-                            }),
-                            Some(&sid),
-                            CMD_TIMEOUT,
-                        )?;
-                        client.send_cdp(
-                            "Input.dispatchMouseEvent",
-                            json!({
-                                "type": "mouseReleased",
-                                "x": cx,
-                                "y": cy,
-                                "button": btn,
-                                "buttons": 0,
-                                "clickCount": count,
-                                "modifiers": mods,
-                            }),
-                            Some(&sid),
-                            CMD_TIMEOUT,
-                        )?;
-                    }
-                    "scroll" => {
-                        let sx = ev.x.unwrap_or(500.0).max(0.0).round() as i64;
-                        let sy = ev.y.unwrap_or(350.0).max(0.0).round() as i64;
-                        client.send_cdp(
-                            "Input.dispatchMouseEvent",
-                            json!({
-                                "type": "mouseWheel",
-                                "x": sx,
-                                "y": sy,
-                                "deltaX": ev.delta_x.unwrap_or(0.0),
-                                "deltaY": ev.delta_y.unwrap_or(0.0),
-                                "modifiers": mods,
-                            }),
-                            Some(&sid),
-                            CMD_TIMEOUT,
-                        )?;
-                    }
-                    "type" => {
-                        if let Some(txt) = ev.text.as_deref() {
-                            if !txt.is_empty() {
-                                client.send_cdp(
-                                    "Input.insertText",
-                                    json!({ "text": txt }),
-                                    Some(&sid),
-                                    CMD_TIMEOUT,
-                                )?;
-                            }
-                        }
-                        if ev.press_enter == Some(true) {
-                            Self::dispatch_key(client, &sid, "Enter", 0)?;
-                        }
-                    }
-                    "key" => {
-                        let key_name = ev.key.as_deref().unwrap_or("Enter");
-                        let repeat = ev.repeat.unwrap_or(1).clamp(1, 20);
-                        let base_cmd_mod = platform_cmd_modifier();
-                        for _ in 0..repeat {
-                            if let Some((k, code, vk, cmd_mods, cmd)) =
-                                edit_command_def_for_os(key_name, base_cmd_mod)
-                            {
-                                client.send_cdp(
-                                    "Input.dispatchKeyEvent",
-                                    json!({
-                                        "type": "rawKeyDown",
-                                        "key": k,
-                                        "code": code,
-                                        "windowsVirtualKeyCode": vk,
-                                        "modifiers": cmd_mods,
-                                        "commands": [cmd],
-                                    }),
-                                    Some(&sid),
-                                    CMD_TIMEOUT,
-                                )?;
-                                client.send_cdp(
-                                    "Input.dispatchKeyEvent",
-                                    json!({
-                                        "type": "keyUp",
-                                        "key": k,
-                                        "code": code,
-                                        "windowsVirtualKeyCode": vk,
-                                        "modifiers": cmd_mods,
-                                    }),
-                                    Some(&sid),
-                                    CMD_TIMEOUT,
-                                )?;
-                            } else {
-                                Self::dispatch_key(client, &sid, key_name, mods)?;
-                            }
-                        }
-                    }
-                    "navigate" => {
-                        let url = normalize_url(ev.url.as_deref().unwrap_or("about:blank"))
-                            .map_err(CdpError::new)?;
-                        client.send_cdp(
-                            "Page.navigate",
-                            json!({ "url": url }),
-                            Some(&sid),
-                            CMD_TIMEOUT,
-                        )?;
-                        nav_mutated = true;
-                    }
-                    "back" | "forward" => {
-                        let hist = client.send_cdp(
-                            "Page.getNavigationHistory",
-                            json!({}),
-                            Some(&sid),
-                            CMD_TIMEOUT,
-                        )?;
-                        let cur_idx = hist
-                            .get("currentIndex")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0);
-                        let next_idx = cur_idx + if action == "back" { -1 } else { 1 };
-                        if let Some(entries) = hist.get("entries").and_then(|v| v.as_array()) {
-                            if next_idx >= 0 && (next_idx as usize) < entries.len() {
-                                if let Some(entry_id) = entries[next_idx as usize].get("id") {
-                                    client.send_cdp(
-                                        "Page.navigateToHistoryEntry",
-                                        json!({ "entryId": entry_id }),
-                                        Some(&sid),
-                                        CMD_TIMEOUT,
-                                    )?;
-                                    nav_mutated = true;
-                                }
-                            }
-                        }
-                    }
-                    "reload" => {
-                        client.send_cdp("Page.reload", json!({}), Some(&sid), CMD_TIMEOUT)?;
-                        nav_mutated = true;
-                    }
-                    _ => {}
-                }
-                Ok(())
-            })();
-
+            let step_res = Self::dispatch_page_event(client, &tid, &sid, ev, &mut nav_mutated);
             {
                 let tabs = client.tabs.lock().unwrap();
                 let still_active = tabs.tab_epoch == expected_epoch
@@ -541,8 +251,6 @@ impl InputDispatcher {
             }
         }
 
-        // Immediately resume GPU screencast if this interaction woke an idle-paused session
-        // or switched tabs while unpaused.
         let (active_now, is_paused_now) = {
             let ts = client.tabs.lock().unwrap();
             (ts.active_target_id.clone(), ts.paused)
@@ -555,8 +263,10 @@ impl InputDispatcher {
                     || (tab_mutated
                         && active_now.is_some()
                         && cap.screencast_target_id != active_now));
-            let tid = if need_sc { active_now } else { None };
-            (tid, cap.screencast_quality.clone())
+            (
+                need_sc.then_some(active_now).flatten(),
+                cap.screencast_quality.clone(),
+            )
         };
         if !is_paused_now {
             if let Some(tid) = wake_tid {
@@ -574,7 +284,6 @@ impl InputDispatcher {
         } else {
             client.tabs.lock().unwrap().cached_tabs.clone()
         };
-
         let (active_tid, epoch, paused, pause_epoch, dialog) = {
             let ts = client.tabs.lock().unwrap();
             (
@@ -586,7 +295,6 @@ impl InputDispatcher {
             )
         };
         let seq = client.capture.lock().unwrap().frame_seq;
-        let t_hash = hash_tabs(&tabs);
 
         let mut resp = json!({
             "ok": true,
@@ -599,13 +307,13 @@ impl InputDispatcher {
             "activeTargetId": active_tid,
             "dialog": dialog,
             "epoch": epoch,
-            "tabsHash": t_hash,
+            "tabsHash": hash_tabs(&tabs),
             "seq": seq,
         });
         if tab_mutated || nav_mutated {
             resp["tabs"] = json!(tabs);
         }
-        crate::cdp::capture::piggyback_post_input_frame(
+        let image_frame = crate::cdp::capture::piggyback_post_input_frame_reply(
             client,
             &mut resp,
             &params,
@@ -614,7 +322,283 @@ impl InputDispatcher {
             tab_mutated || nav_mutated,
         );
         resp["serverMs"] = json!(t_start.elapsed().as_millis() as u64);
-        Ok(resp)
+        Ok(FrameReply {
+            meta: resp,
+            image_frame,
+        })
+    }
+
+    fn switch_tab(
+        client: &Arc<CdpClient>,
+        req: Option<&str>,
+    ) -> Result<(Option<Vec<TabInfo>>, bool), CdpError> {
+        let cur_tabs = client.list_tabs(false)?;
+        let active = client.active_target_id();
+        let chosen = req
+            .and_then(|id| cur_tabs.iter().find(|tab| tab.target_id == id))
+            .or_else(|| {
+                cur_tabs
+                    .iter()
+                    .find(|tab| Some(tab.target_id.as_str()) == active.as_deref())
+            })
+            .or_else(|| cur_tabs.first());
+        let Some(tid) = chosen.map(|tab| tab.target_id.as_str()) else {
+            client.stop_screencast();
+            client.tabs.lock().unwrap().clear_no_tabs();
+            client.capture.lock().unwrap().clear_latest_frame();
+            return Ok((Some(cur_tabs), false));
+        };
+        match client.attach(tid) {
+            Ok(_) => {
+                client.tabs.lock().unwrap().set_active_target(tid, true);
+                client.sync_focus_emulation(Some(tid));
+                client.capture.lock().unwrap().clear_latest_frame();
+                Ok((None, false))
+            }
+            Err(err) if err.is_target_gone() && client.is_connected() => {
+                client.handle_target_gone(tid, true);
+                let (fb_tid, fb_tabs) = client.resolve_target_id(None, true, true)?;
+                if let Some(fb) = fb_tid {
+                    if client.attach(&fb).is_ok() {
+                        client.sync_focus_emulation(Some(&fb));
+                    }
+                }
+                Ok((Some(fb_tabs), true))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_mouse(
+        client: &Arc<CdpClient>,
+        sid: &str,
+        kind: &str,
+        x: i64,
+        y: i64,
+        button: &str,
+        buttons: u8,
+        click_count: Option<u8>,
+        mods: i32,
+    ) -> Result<(), CdpError> {
+        let mut payload = json!({
+            "type": kind,
+            "x": x,
+            "y": y,
+            "button": button,
+            "buttons": buttons,
+            "modifiers": mods,
+        });
+        if let Some(cc) = click_count {
+            payload["clickCount"] = json!(cc);
+        }
+        client.send_cdp("Input.dispatchMouseEvent", payload, Some(sid), CMD_TIMEOUT)?;
+        Ok(())
+    }
+
+    fn dispatch_page_event(
+        client: &Arc<CdpClient>,
+        tid: &str,
+        sid: &str,
+        ev: &crate::cdp::client::InputEvent,
+        nav_mutated: &mut bool,
+    ) -> Result<(), CdpError> {
+        let mods = ev.modifiers.unwrap_or(0).clamp(0, 15);
+        let coord = |v: Option<f64>, def: f64| v.unwrap_or(def).max(0.0).round() as i64;
+        match ev.action.as_str() {
+            "dialog" => {
+                let mut dlg_params = json!({ "accept": ev.accept.unwrap_or(true) });
+                if let Some(pt) = ev.prompt_text.as_deref().or(ev.text.as_deref()) {
+                    dlg_params["promptText"] = json!(pt);
+                }
+                let res = client.send_cdp(
+                    "Page.handleJavaScriptDialog",
+                    dlg_params,
+                    Some(sid),
+                    Duration::from_secs(5),
+                );
+                client.tabs.lock().unwrap().clear_dialog(tid);
+                if let Err(err) = res {
+                    if !err.message.to_ascii_lowercase().contains("no dialog") {
+                        return Err(err);
+                    }
+                }
+            }
+            "mousemove" => {
+                let btns = ev.buttons.unwrap_or(0);
+                let btn = match ev.button.as_deref() {
+                    Some(b @ ("left" | "right" | "middle")) => b,
+                    _ if btns & 1 != 0 => "left",
+                    _ if btns & 2 != 0 => "right",
+                    _ if btns & 4 != 0 => "middle",
+                    _ => "none",
+                };
+                Self::dispatch_mouse(
+                    client,
+                    sid,
+                    "mouseMoved",
+                    coord(ev.x, 0.0),
+                    coord(ev.y, 0.0),
+                    btn,
+                    btns,
+                    None,
+                    mods,
+                )?;
+            }
+            "mousedown" | "mouseup" => {
+                let (btn, default_mask) = mouse_button_and_mask(ev.button.as_deref());
+                let is_down = ev.action == "mousedown";
+                let btns = ev.buttons.unwrap_or(if is_down { default_mask } else { 0 });
+                let count = ev.click_count.unwrap_or(1).clamp(1, 3);
+                Self::dispatch_mouse(
+                    client,
+                    sid,
+                    if is_down {
+                        "mousePressed"
+                    } else {
+                        "mouseReleased"
+                    },
+                    coord(ev.x, 0.0),
+                    coord(ev.y, 0.0),
+                    btn,
+                    btns,
+                    Some(count),
+                    mods,
+                )?;
+            }
+            "click" => {
+                let (cx, cy) = (coord(ev.x, 0.0), coord(ev.y, 0.0));
+                let (btn, mask) = mouse_button_and_mask(ev.button.as_deref());
+                let count = ev.click_count.unwrap_or(1).clamp(1, 3);
+                Self::dispatch_mouse(client, sid, "mouseMoved", cx, cy, "none", 0, None, mods)?;
+                Self::dispatch_mouse(
+                    client,
+                    sid,
+                    "mousePressed",
+                    cx,
+                    cy,
+                    btn,
+                    mask,
+                    Some(count),
+                    mods,
+                )?;
+                Self::dispatch_mouse(
+                    client,
+                    sid,
+                    "mouseReleased",
+                    cx,
+                    cy,
+                    btn,
+                    0,
+                    Some(count),
+                    mods,
+                )?;
+            }
+            "scroll" => {
+                client.send_cdp(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mouseWheel",
+                        "x": coord(ev.x, 500.0),
+                        "y": coord(ev.y, 350.0),
+                        "deltaX": ev.delta_x.unwrap_or(0.0),
+                        "deltaY": ev.delta_y.unwrap_or(0.0),
+                        "modifiers": mods,
+                    }),
+                    Some(sid),
+                    CMD_TIMEOUT,
+                )?;
+            }
+            "type" => {
+                if let Some(txt) = ev.text.as_deref().filter(|t| !t.is_empty()) {
+                    client.send_cdp(
+                        "Input.insertText",
+                        json!({ "text": txt }),
+                        Some(sid),
+                        CMD_TIMEOUT,
+                    )?;
+                }
+                if ev.press_enter == Some(true) {
+                    Self::dispatch_key(client, sid, "Enter", 0)?;
+                }
+            }
+            "key" => {
+                let key_name = ev.key.as_deref().unwrap_or("Enter");
+                let repeat = ev.repeat.unwrap_or(1).clamp(1, 20);
+                let base_cmd_mod = platform_cmd_modifier();
+                for _ in 0..repeat {
+                    if let Some((k, code, vk, cmd_mods, cmd)) =
+                        edit_command_def_for_os(key_name, base_cmd_mod)
+                    {
+                        client.send_cdp(
+                            "Input.dispatchKeyEvent",
+                            json!({
+                                "type": "rawKeyDown",
+                                "key": k, "code": code,
+                                "windowsVirtualKeyCode": vk,
+                                "modifiers": cmd_mods,
+                                "commands": [cmd],
+                            }),
+                            Some(sid),
+                            CMD_TIMEOUT,
+                        )?;
+                        client.send_cdp(
+                            "Input.dispatchKeyEvent",
+                            json!({
+                                "type": "keyUp",
+                                "key": k, "code": code,
+                                "windowsVirtualKeyCode": vk,
+                                "modifiers": cmd_mods,
+                            }),
+                            Some(sid),
+                            CMD_TIMEOUT,
+                        )?;
+                    } else {
+                        Self::dispatch_key(client, sid, key_name, mods)?;
+                    }
+                }
+            }
+            "navigate" => {
+                let url = normalize_url(ev.url.as_deref().unwrap_or("about:blank"))
+                    .map_err(CdpError::new)?;
+                client.send_cdp(
+                    "Page.navigate",
+                    json!({ "url": url }),
+                    Some(sid),
+                    CMD_TIMEOUT,
+                )?;
+                *nav_mutated = true;
+            }
+            "back" | "forward" => {
+                let hist = client.send_cdp(
+                    "Page.getNavigationHistory",
+                    json!({}),
+                    Some(sid),
+                    CMD_TIMEOUT,
+                )?;
+                let cur_idx = hist["currentIndex"].as_i64().unwrap_or(0);
+                let next_idx = cur_idx + if ev.action == "back" { -1 } else { 1 };
+                if let Some(entry_id) = hist["entries"]
+                    .as_array()
+                    .and_then(|e| usize::try_from(next_idx).ok().and_then(|i| e.get(i)))
+                    .and_then(|entry| entry.get("id"))
+                {
+                    client.send_cdp(
+                        "Page.navigateToHistoryEntry",
+                        json!({ "entryId": entry_id }),
+                        Some(sid),
+                        CMD_TIMEOUT,
+                    )?;
+                    *nav_mutated = true;
+                }
+            }
+            "reload" => {
+                client.send_cdp("Page.reload", json!({}), Some(sid), CMD_TIMEOUT)?;
+                *nav_mutated = true;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn disconnect(client: &Arc<CdpClient>, started_at: Instant) -> Value {
@@ -641,9 +625,8 @@ impl InputDispatcher {
             None,
             CMD_TIMEOUT,
         )?;
-        let tid = created
-            .get("targetId")
-            .and_then(Value::as_str)
+        let tid = created["targetId"]
+            .as_str()
             .filter(|id| is_valid_target_id(id))
             .ok_or_else(|| CdpError::new("Target.createTarget missing valid targetId"))?;
         client.tabs.lock().unwrap().activate_new_tab(tid);
@@ -699,16 +682,14 @@ impl InputDispatcher {
         modifiers: i32,
     ) -> Result<(), CdpError> {
         let (key, code, key_code, text) = key_def(key_name);
+        let emit_char = (modifiers & (2 | 4)) == 0;
         let mut down = json!({
             "type": "rawKeyDown",
-            "key": key,
-            "code": code,
+            "key": key, "code": code,
             "windowsVirtualKeyCode": key_code,
             "nativeVirtualKeyCode": key_code,
             "modifiers": modifiers,
         });
-        // Do not emit printable `char` when Ctrl or Meta is held.
-        let emit_char = (modifiers & (2 | 4)) == 0;
         if emit_char {
             if let Some(ref txt) = text {
                 down["text"] = json!(txt);
@@ -721,16 +702,13 @@ impl InputDispatcher {
             Some(session_id),
             CMD_TIMEOUT,
         )?;
-
         if emit_char {
             if let Some(txt) = text {
                 client.send_cdp(
                     "Input.dispatchKeyEvent",
                     json!({
                         "type": "char",
-                        "text": txt,
-                        "key": key,
-                        "code": code,
+                        "text": txt, "key": key, "code": code,
                         "windowsVirtualKeyCode": key_code,
                         "modifiers": modifiers,
                     }),
@@ -739,13 +717,11 @@ impl InputDispatcher {
                 )?;
             }
         }
-
         client.send_cdp(
             "Input.dispatchKeyEvent",
             json!({
                 "type": "keyUp",
-                "key": key,
-                "code": code,
+                "key": key, "code": code,
                 "windowsVirtualKeyCode": key_code,
                 "nativeVirtualKeyCode": key_code,
                 "modifiers": modifiers,
@@ -768,11 +744,11 @@ pub fn mouse_button_and_mask(raw: Option<&str>) -> (&'static str, u8) {
 pub const fn platform_cmd_modifier() -> i32 {
     #[cfg(target_os = "macos")]
     {
-        4 // Meta (Command)
+        4
     }
     #[cfg(not(target_os = "macos"))]
     {
-        2 // Control
+        2
     }
 }
 
@@ -792,59 +768,79 @@ pub fn edit_command_def_for_os(
 }
 
 pub fn key_def(name: &str) -> (String, String, i32, Option<String>) {
-    match name {
-        "Backspace" => ("Backspace".into(), "Backspace".into(), 8, None),
-        "Delete" => ("Delete".into(), "Delete".into(), 46, None),
-        "Tab" => ("Tab".into(), "Tab".into(), 9, None),
-        "Escape" => ("Escape".into(), "Escape".into(), 27, None),
-        "ArrowUp" => ("ArrowUp".into(), "ArrowUp".into(), 38, None),
-        "ArrowDown" => ("ArrowDown".into(), "ArrowDown".into(), 40, None),
-        "ArrowLeft" => ("ArrowLeft".into(), "ArrowLeft".into(), 37, None),
-        "ArrowRight" => ("ArrowRight".into(), "ArrowRight".into(), 39, None),
-        "PageUp" => ("PageUp".into(), "PageUp".into(), 33, None),
-        "PageDown" => ("PageDown".into(), "PageDown".into(), 34, None),
-        "Home" => ("Home".into(), "Home".into(), 36, None),
-        "End" => ("End".into(), "End".into(), 35, None),
-        "Space" | " " => (" ".into(), "Space".into(), 32, Some(" ".into())),
-        "Enter" => ("Enter".into(), "Enter".into(), 13, Some("\r".into())),
-        s if s.len() == 1 && s.is_ascii() => {
-            let b = s.as_bytes()[0];
-            let (code, vk): (String, i32) = match b {
-                b'a'..=b'z' => (format!("Key{}", (b - 32) as char), (b - 32) as i32),
-                b'A'..=b'Z' => (format!("Key{}", b as char), b as i32),
-                b'0'..=b'9' => (format!("Digit{}", b as char), b as i32),
-                b'/' | b'?' => ("Slash".into(), 191),
-                b'.' | b'>' => ("Period".into(), 190),
-                b',' | b'<' => ("Comma".into(), 188),
-                b';' | b':' => ("Semicolon".into(), 186),
-                b'\'' | b'"' => ("Quote".into(), 222),
-                b'[' | b'{' => ("BracketLeft".into(), 219),
-                b']' | b'}' => ("BracketRight".into(), 221),
-                b'\\' | b'|' => ("Backslash".into(), 220),
-                b'-' | b'_' => ("Minus".into(), 189),
-                b'=' | b'+' => ("Equal".into(), 187),
-                b'`' | b'~' => ("Backquote".into(), 192),
-                b'!' => ("Digit1".into(), 49),
-                b'@' => ("Digit2".into(), 50),
-                b'#' => ("Digit3".into(), 51),
-                b'$' => ("Digit4".into(), 52),
-                b'%' => ("Digit5".into(), 53),
-                b'^' => ("Digit6".into(), 54),
-                b'&' => ("Digit7".into(), 55),
-                b'*' => ("Digit8".into(), 56),
-                b'(' => ("Digit9".into(), 57),
-                b')' => ("Digit0".into(), 48),
-                _ => ("Unidentified".into(), b as i32),
-            };
-            let txt = if (0x20..=0x7E).contains(&b) {
-                Some(s.to_string())
-            } else {
-                None
-            };
-            (s.to_string(), code, vk, txt)
-        }
-        other => (other.into(), other.into(), 0, None),
+    const NAMED: &[(&str, &str, &str, i32, Option<&str>)] = &[
+        ("Backspace", "Backspace", "Backspace", 8, None),
+        ("Delete", "Delete", "Delete", 46, None),
+        ("Tab", "Tab", "Tab", 9, None),
+        ("Escape", "Escape", "Escape", 27, None),
+        ("ArrowUp", "ArrowUp", "ArrowUp", 38, None),
+        ("ArrowDown", "ArrowDown", "ArrowDown", 40, None),
+        ("ArrowLeft", "ArrowLeft", "ArrowLeft", 37, None),
+        ("ArrowRight", "ArrowRight", "ArrowRight", 39, None),
+        ("PageUp", "PageUp", "PageUp", 33, None),
+        ("PageDown", "PageDown", "PageDown", 34, None),
+        ("Home", "Home", "Home", 36, None),
+        ("End", "End", "End", 35, None),
+        ("Space", " ", "Space", 32, Some(" ")),
+        (" ", " ", "Space", 32, Some(" ")),
+        ("Enter", "Enter", "Enter", 13, Some("\r")),
+    ];
+    if let Some(&(_, k, code, vk, txt)) = NAMED.iter().find(|&&(n, ..)| n == name) {
+        return (k.into(), code.into(), vk, txt.map(String::from));
     }
+    if name.len() == 1 && name.is_ascii() {
+        let b = name.as_bytes()[0];
+        let (code, vk): (String, i32) = match b {
+            b'a'..=b'z' => (format!("Key{}", (b - 32) as char), (b - 32) as i32),
+            b'A'..=b'Z' => (format!("Key{}", b as char), b as i32),
+            b'0'..=b'9' => (format!("Digit{}", b as char), b as i32),
+            _ => {
+                const PUNCT: &[(u8, &str, i32)] = &[
+                    (b'/', "Slash", 191),
+                    (b'?', "Slash", 191),
+                    (b'.', "Period", 190),
+                    (b'>', "Period", 190),
+                    (b',', "Comma", 188),
+                    (b'<', "Comma", 188),
+                    (b';', "Semicolon", 186),
+                    (b':', "Semicolon", 186),
+                    (b'\'', "Quote", 222),
+                    (b'"', "Quote", 222),
+                    (b'[', "BracketLeft", 219),
+                    (b'{', "BracketLeft", 219),
+                    (b']', "BracketRight", 221),
+                    (b'}', "BracketRight", 221),
+                    (b'\\', "Backslash", 220),
+                    (b'|', "Backslash", 220),
+                    (b'-', "Minus", 189),
+                    (b'_', "Minus", 189),
+                    (b'=', "Equal", 187),
+                    (b'+', "Equal", 187),
+                    (b'`', "Backquote", 192),
+                    (b'~', "Backquote", 192),
+                    (b'!', "Digit1", 49),
+                    (b'@', "Digit2", 50),
+                    (b'#', "Digit3", 51),
+                    (b'$', "Digit4", 52),
+                    (b'%', "Digit5", 53),
+                    (b'^', "Digit6", 54),
+                    (b'&', "Digit7", 55),
+                    (b'*', "Digit8", 56),
+                    (b'(', "Digit9", 57),
+                    (b')', "Digit0", 48),
+                ];
+                PUNCT
+                    .iter()
+                    .find(|&&(ch, ..)| ch == b)
+                    .map_or(("Unidentified".into(), b as i32), |&(_, c, v)| {
+                        (c.into(), v)
+                    })
+            }
+        };
+        let txt = (0x20..=0x7E).contains(&b).then(|| name.to_string());
+        return (name.to_string(), code, vk, txt);
+    }
+    (name.into(), name.into(), 0, None)
 }
 
 #[cfg(test)]
