@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The project uses [Semantic Versioning](https://semver.org/) and updates this file automatically via [Release Please](https://github.com/googleapis/release-please) from Conventional Commits.
 
+## [0.9.1](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.9.0...v0.9.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **panel:** sync Panel Kit v0.5.1 (fa2377ac7ab4) ([#77](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/77)) ([67fbc53](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/67fbc53ff55aad1db30076b464ea014f30fae28d))
+
 ## [0.9.0](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.8.2...v0.9.0) (2026-12-01)
 
 
