@@ -382,6 +382,7 @@ fn spawn_chrome(args: &[OsString]) -> Result<Receiver<String>, String> {
     use std::io::{BufRead, BufReader};
     use std::os::unix::process::CommandExt;
 
+    crate::kit::test_guard::ensure_not_in_test("spawn Chrome")?;
     let candidates = match env::var_os("CHROME_STREAM_CHROME_BIN").filter(|bin| !bin.is_empty()) {
         Some(bin) => vec![bin],
         None => chrome_candidates().iter().map(OsString::from).collect(),

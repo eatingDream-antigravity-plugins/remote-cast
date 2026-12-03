@@ -15,7 +15,15 @@ const __dirname = path.dirname(__filename);
 const require = moduleNs.createRequire(import.meta.url);
 
 const ENTRY_TS = path.join(__dirname, "stage.ts");
-const MODULES: readonly string[] = ["kit/bridge.ts", "net-policy.ts", "i18n.ts", "chrome-view.ts"];
+const MODULES: readonly string[] = [
+  "kit/bridge.ts",
+  "net-policy.ts",
+  "i18n.ts",
+  "rpc-scheduler.ts",
+  "chrome-dom.ts",
+  "chrome-input.ts",
+  "chrome-view.ts",
+];
 const BOOT_TOKEN = "/*__CHROME_STREAM_BOOT__*/";
 
 function tryLoadEsbuild(): typeof esbuildNs | null {

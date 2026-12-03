@@ -1,188 +1,28 @@
 use crate::cdp::discovery::validate_loopback_ws_url;
-use crate::stream::dedup::{base64_encode, sha1};
+pub use crate::cdp::wake::CancelSignal;
+use crate::cdp::wake::{poll_fd_or_wake, PollOutcome, WakePipe};
+use crate::stream::dedup::{base64_encode, Sha1};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const MAX_WS_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_WS_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const HANDOFF_QUIESCE_TIMEOUT: Duration = Duration::from_millis(1500);
+const REUSABLE_BUF_SHRINK_THRESHOLD: usize = 2 * 1024 * 1024;
+const STACK_WRITE_MAX_PAYLOAD: usize = 512;
 
-pub(crate) struct WakePipe {
-    read_fd: OwnedFd,
-    write_fd: OwnedFd,
-}
-
-impl WakePipe {
-    pub(crate) fn new() -> io::Result<Self> {
-        let mut fds = [-1 as libc::c_int; 2];
-        #[cfg(target_os = "linux")]
-        {
-            // SAFETY: fds points to two writable c_int slots; pipe2 atomically sets O_CLOEXEC|O_NONBLOCK.
-            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: pipe2 succeeded and returned two newly allocated file descriptors.
-            let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-            let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-            Ok(Self { read_fd, write_fd })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            // SAFETY: fds points to two writable c_int slots.
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: pipe succeeded and returned two newly allocated file descriptors.
-            let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-            let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-            for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
-                set_nonblocking_cloexec(fd)?;
-            }
-            Ok(Self { read_fd, write_fd })
-        }
-    }
-
-    pub(crate) fn read_fd(&self) -> RawFd {
-        self.read_fd.as_raw_fd()
-    }
-
-    pub(crate) fn wake(&self) {
-        let byte = [1u8; 1];
-        // SAFETY: write_fd is a valid nonblocking pipe descriptor.
-        let _ = unsafe { libc::write(self.write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
-    }
-
-    pub(crate) fn drain(&self) {
-        let mut buf = [0u8; 64];
-        loop {
-            // SAFETY: read_fd is a valid nonblocking pipe descriptor.
-            let n =
-                unsafe { libc::read(self.read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                break;
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn set_nonblocking_cloexec(fd: RawFd) -> io::Result<()> {
-    // SAFETY: fd is a valid open descriptor owned by the caller.
-    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if fd_flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if fl_flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PollOutcome {
-    Readable,
-    Woken,
-    Timeout,
-}
-
-fn poll_fd_or_wake(
-    fd: RawFd,
-    wake_rd: RawFd,
-    timeout: Option<Duration>,
-) -> io::Result<PollOutcome> {
-    let deadline = timeout.map(|d| Instant::now() + d);
-    loop {
-        let timeout_ms: libc::c_int = match deadline {
-            None => -1,
-            Some(end) => {
-                let rem = end.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return Ok(PollOutcome::Timeout);
-                }
-                rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
-            }
-        };
-        let mut pfds = [
-            libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake_rd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        // SAFETY: pfds is a valid 2-element pollfd array.
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if rc == 0 {
-            return Ok(PollOutcome::Timeout);
-        }
-        if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-            return Ok(PollOutcome::Woken);
-        }
-        if pfds[0].revents != 0 {
-            return Ok(PollOutcome::Readable);
-        }
-    }
-}
-
-pub struct CancelSignal {
-    cancelled: AtomicBool,
-    wake: Option<WakePipe>,
-}
-
-impl CancelSignal {
-    pub fn new() -> Self {
-        Self {
-            cancelled: AtomicBool::new(false),
-            wake: WakePipe::new().ok(),
-        }
-    }
-
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        if let Some(wake) = &self.wake {
-            wake.wake();
-        }
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-
-    fn wake_fd(&self) -> Option<RawFd> {
-        self.wake.as_ref().map(WakePipe::read_fd)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum TransportEvent {
-    Text(String),
+#[derive(Debug, Clone, Copy)]
+pub enum TransportEvent<'a> {
+    Text(&'a str),
     Closed,
 }
 
-pub type EventCallback = Arc<dyn Fn(TransportEvent) + Send + Sync>;
+pub type EventCallback = Arc<dyn Fn(TransportEvent<'_>) + Send + Sync>;
 
 pub trait CdpTransport: Send + Sync {
     fn send_text(&self, text: &str) -> Result<(), String>;
@@ -268,14 +108,9 @@ impl WsTransport {
             .map_err(|e| format!("Failed generating WebSocket key: {e}"))?;
         let sec_key = base64_encode(&key_bytes);
 
-        let host_header = if host == "::1" {
-            format!("[::1]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
         let req = format!(
             "GET {path} HTTP/1.1\r\n\
-             Host: {host_header}\r\n\
+             Host: {addr_str}\r\n\
              Upgrade: websocket\r\n\
              Connection: Upgrade\r\n\
              Sec-WebSocket-Key: {sec_key}\r\n\
@@ -316,7 +151,6 @@ impl WsTransport {
     ) -> Result<Arc<Self>, String> {
         let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        // Clear read timeout for persistent idle WebSocket keepalive.
         let _ = stream.set_read_timeout(None);
         let reader_stream = stream
             .try_clone()
@@ -412,7 +246,6 @@ impl CdpTransport for WsTransport {
             HandoffState::Taken(stream, residual) => {
                 *guard = HandoffState::Closed;
                 drop(guard);
-                // Serialize with any in-flight send_text and reject handoff if a write already failed.
                 let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
                 if !self.open.swap(false, Ordering::SeqCst) {
                     let _ = stream.shutdown(Shutdown::Both);
@@ -425,17 +258,11 @@ impl CdpTransport for WsTransport {
                 None
             }
             HandoffState::Requested | HandoffState::Running => {
-                // Timed out before reader loop entered Taken under this same mutex: cleanly resume.
                 wake.drain();
                 None
             }
         }
     }
-}
-
-#[cfg(test)]
-fn read_http_response_headers(stream: &mut TcpStream) -> Result<(String, Vec<u8>), String> {
-    read_http_response_headers_cancellable(stream, Duration::from_secs(5), None)
 }
 
 fn read_http_response_headers_cancellable(
@@ -475,31 +302,51 @@ fn read_http_response_headers_cancellable(
         } else {
             false
         };
-        let read_wait = if cancel.is_some() && !has_wake {
-            remaining.min(Duration::from_millis(100))
-        } else {
-            remaining
-        };
-        let _ = stream.set_read_timeout(Some(read_wait));
-        let n = match stream.read(&mut chunk) {
-            Ok(n) => n,
-            Err(e)
-                if cancel.is_some()
-                    && !has_wake
-                    && matches!(
+        let n = if has_wake {
+            let _ = stream.set_nonblocking(true);
+            let res = stream.read(&mut chunk);
+            let _ = stream.set_nonblocking(false);
+            match res {
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
                         e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
                     ) =>
-            {
-                continue;
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
             }
-            Err(e) => return Err(e.to_string()),
+        } else {
+            let read_wait = if cancel.is_some() {
+                remaining.min(Duration::from_millis(100))
+            } else {
+                remaining
+            };
+            let _ = stream.set_read_timeout(Some(read_wait));
+            match stream.read(&mut chunk) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if cancel.is_some()
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
         };
         if n == 0 {
             return Err("EOF during WebSocket handshake".to_string());
         }
         buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = find_crlf_crlf(&buf) {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let headers = String::from_utf8_lossy(&buf[..pos]).to_string();
             let residual = buf[pos + 4..].to_vec();
             return Ok((headers, residual));
@@ -510,10 +357,6 @@ fn read_http_response_headers_cancellable(
     }
 }
 
-fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
 fn verify_handshake_response(headers: &str, sec_key: &str) -> Result<(), String> {
     let mut lines = headers.lines();
     let status = lines.next().unwrap_or("");
@@ -522,16 +365,13 @@ fn verify_handshake_response(headers: &str, sec_key: &str) -> Result<(), String>
             "Expected HTTP 101 Switching Protocols, got: {status}"
         ));
     }
-
     let expected_accept = expected_ws_accept(sec_key);
-    let mut got_accept = None;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("sec-websocket-accept") {
-                got_accept = Some(v.trim().to_string());
-            }
-        }
-    }
+    let got_accept = lines.find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("sec-websocket-accept")
+            .then(|| v.trim())
+    });
     match got_accept {
         Some(actual) if actual == expected_accept => Ok(()),
         Some(actual) => Err(format!(
@@ -542,36 +382,50 @@ fn verify_handshake_response(headers: &str, sec_key: &str) -> Result<(), String>
 }
 
 pub fn expected_ws_accept(sec_key: &str) -> String {
-    let mut input = Vec::with_capacity(sec_key.len() + WS_GUID.len());
-    input.extend_from_slice(sec_key.as_bytes());
-    input.extend_from_slice(WS_GUID.as_bytes());
-    base64_encode(&sha1(&input))
+    let mut h = Sha1::new();
+    h.update(sec_key.as_bytes());
+    h.update(WS_GUID.as_bytes());
+    base64_encode(&h.finalize())
 }
 
-fn write_client_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+fn write_client_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> io::Result<()> {
     let mut mask = [0u8; 4];
-    getrandom::fill(&mut mask).map_err(|e| std::io::Error::other(format!("CSPRNG failed: {e}")))?;
-
+    getrandom::fill(&mut mask).map_err(|e| io::Error::other(format!("CSPRNG failed: {e}")))?;
     let len = payload.len();
-    let mut header = Vec::with_capacity(14);
-    header.push(0x80 | (opcode & 0x0F)); // FIN=1
-    if len < 126 {
-        header.push(0x80 | (len as u8));
-    } else if len <= 65_535 {
-        header.push(0x80 | 126);
-        header.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
-        header.push(0x80 | 127);
-        header.extend_from_slice(&(len as u64).to_be_bytes());
-    }
-    header.extend_from_slice(&mask);
 
-    let mut masked = Vec::with_capacity(len);
-    for (i, &b) in payload.iter().enumerate() {
-        masked.push(b ^ mask[i & 3]);
+    // Zero-allocation single-syscall fast path for small control/CDP frames (<= 512 B).
+    if len <= STACK_WRITE_MAX_PAYLOAD {
+        let mut stack = [0u8; 14 + STACK_WRITE_MAX_PAYLOAD];
+        stack[0] = 0x80 | (opcode & 0x0F);
+        let mut pos = 2;
+        if len < 126 {
+            stack[1] = 0x80 | (len as u8);
+        } else {
+            stack[1] = 0x80 | 126;
+            stack[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+            pos = 4;
+        }
+        stack[pos..pos + 4].copy_from_slice(&mask);
+        pos += 4;
+        for (i, &b) in payload.iter().enumerate() {
+            stack[pos + i] = b ^ mask[i & 3];
+        }
+        writer.write_all(&stack[..pos + len])?;
+        return writer.flush();
     }
-    writer.write_all(&header)?;
-    writer.write_all(&masked)?;
+
+    let mut frame = Vec::with_capacity(14 + len);
+    frame.push(0x80 | (opcode & 0x0F));
+    if len <= 65_535 {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    frame.extend(payload.iter().enumerate().map(|(i, &b)| b ^ mask[i & 3]));
+    writer.write_all(&frame)?;
     writer.flush()
 }
 
@@ -603,11 +457,10 @@ impl<R: Read> PrefixedReader<R> {
         (self.inner, residual)
     }
 
-    fn read_exact_bytes(&mut self, mut dst: &mut [u8]) -> std::io::Result<()> {
+    fn read_exact_bytes(&mut self, mut dst: &mut [u8]) -> io::Result<()> {
         while !dst.is_empty() {
             if self.pos < self.prefix.len() {
-                let avail = self.prefix.len() - self.pos;
-                let take = avail.min(dst.len());
+                let take = (self.prefix.len() - self.pos).min(dst.len());
                 dst[..take].copy_from_slice(&self.prefix[self.pos..self.pos + take]);
                 self.pos += take;
                 dst = &mut dst[take..];
@@ -615,8 +468,8 @@ impl<R: Read> PrefixedReader<R> {
             }
             let n = self.inner.read(dst)?;
             if n == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
                     "EOF reading WebSocket frame",
                 ));
             }
@@ -626,13 +479,12 @@ impl<R: Read> PrefixedReader<R> {
     }
 }
 
-struct WsFrame {
-    fin: bool,
-    opcode: u8,
-    payload: Vec<u8>,
-}
-
-fn read_frame<R: Read>(reader: &mut PrefixedReader<R>) -> std::io::Result<WsFrame> {
+/// Reads one RFC 6455 frame directly into reusable `payload` buffer, strictly enforcing
+/// `MAX_WS_MESSAGE_BYTES` (32 MiB) before allocating.
+fn read_frame_into<R: Read>(
+    reader: &mut PrefixedReader<R>,
+    payload: &mut Vec<u8>,
+) -> io::Result<(bool, u8)> {
     let mut head = [0u8; 2];
     reader.read_exact_bytes(&mut head)?;
     let fin = (head[0] & 0x80) != 0;
@@ -652,8 +504,8 @@ fn read_frame<R: Read>(reader: &mut PrefixedReader<R>) -> std::io::Result<WsFram
             reader.read_exact_bytes(&mut ext)?;
             let raw_len = u64::from_be_bytes(ext);
             if raw_len > MAX_WS_MESSAGE_BYTES as u64 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
                     "WebSocket frame exceeded safety limit",
                 ));
             }
@@ -662,8 +514,8 @@ fn read_frame<R: Read>(reader: &mut PrefixedReader<R>) -> std::io::Result<WsFram
     };
 
     if payload_len > MAX_WS_MESSAGE_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
             "WebSocket frame exceeded safety limit",
         ));
     }
@@ -676,21 +528,71 @@ fn read_frame<R: Read>(reader: &mut PrefixedReader<R>) -> std::io::Result<WsFram
         None
     };
 
-    let mut payload = vec![0u8; payload_len];
+    payload.clear();
+    payload.resize(payload_len, 0);
     if payload_len > 0 {
-        reader.read_exact_bytes(&mut payload)?;
+        reader.read_exact_bytes(payload)?;
     }
     if let Some(m) = mask_key {
         for (i, b) in payload.iter_mut().enumerate() {
             *b ^= m[i & 3];
         }
     }
+    Ok((fin, opcode))
+}
 
-    Ok(WsFrame {
-        fin,
-        opcode,
-        payload,
-    })
+/// Decodes a byte slice of RFC 6455 frames using the exact production frame & fragmentation
+/// decoder and `MAX_WS_MESSAGE_BYTES` (32 MiB) limit. Exposed for fuzzing & property testing.
+pub fn decode_ws_stream(bytes: &[u8]) -> io::Result<Vec<String>> {
+    let mut reader = PrefixedReader::new(Vec::new(), io::Cursor::new(bytes));
+    let mut frame_buf = Vec::new();
+    let mut frag_buf = Vec::new();
+    let mut frag_opcode: Option<u8> = None;
+    let mut out = Vec::new();
+
+    loop {
+        if reader.inner.position() as usize >= bytes.len() {
+            break;
+        }
+        let (fin, opcode) = read_frame_into(&mut reader, &mut frame_buf)?;
+        match opcode {
+            0x8 => break,
+            0x9 | 0xA => {}
+            0x1 | 0x2 => {
+                if fin {
+                    if opcode == 0x1 {
+                        if let Ok(text) = std::str::from_utf8(&frame_buf) {
+                            out.push(text.to_string());
+                        }
+                    }
+                } else {
+                    frag_opcode = Some(opcode);
+                    frag_buf.clear();
+                    frag_buf.extend_from_slice(&frame_buf);
+                }
+            }
+            0x0 if frag_opcode.is_some() => {
+                if frag_buf.len().saturating_add(frame_buf.len()) > MAX_WS_MESSAGE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Fragmented WebSocket message exceeded safety limit",
+                    ));
+                }
+                frag_buf.extend_from_slice(&frame_buf);
+                if fin {
+                    let op = frag_opcode.take();
+                    if op == Some(0x1) {
+                        if let Ok(text) = std::str::from_utf8(&frag_buf) {
+                            out.push(text.to_string());
+                        }
+                    }
+                    frag_buf.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -703,7 +605,8 @@ fn run_reader_loop(
     handoff: HandoffSlot,
     on_event: EventCallback,
 ) {
-    let reader = PrefixedReader::new(residual, stream);
+    let mut reader_opt = Some(PrefixedReader::new(residual, stream));
+    let mut frame_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut frag_buf: Vec<u8> = Vec::new();
     let mut frag_opcode: Option<u8> = None;
 
@@ -721,7 +624,6 @@ fn run_reader_loop(
         false
     };
 
-    let mut reader_opt = Some(reader);
     loop {
         if frag_opcode.is_none() && try_complete_handoff(&mut reader_opt) {
             return;
@@ -747,56 +649,58 @@ fn run_reader_loop(
             }
         }
         let r = reader_opt.as_mut().expect("reader present while running");
-        let Ok(frame) = read_frame(r) else {
+        let Ok((fin, opcode)) = read_frame_into(r, &mut frame_buf) else {
             break;
         };
-        match frame.opcode {
+        match opcode {
             0x8 => {
-                // Close frame
                 if let Ok(mut guard) = writer.lock() {
                     let _ = write_client_frame(&mut *guard, 0x8, &[]);
                 }
                 break;
             }
             0x9 => {
-                // Ping -> reply with Pong
                 if let Ok(mut guard) = writer.lock() {
-                    let _ = write_client_frame(&mut *guard, 0xA, &frame.payload);
+                    let _ = write_client_frame(&mut *guard, 0xA, &frame_buf);
                 }
             }
-            0xA => {
-                // Pong -> ignore
-            }
+            0xA => {}
             0x1 | 0x2 => {
-                if frame.fin {
-                    if frame.opcode == 0x1 {
-                        if let Ok(text) = String::from_utf8(frame.payload) {
+                if fin {
+                    if opcode == 0x1 {
+                        if let Ok(text) = std::str::from_utf8(&frame_buf) {
                             on_event(TransportEvent::Text(text));
                         }
                     }
                 } else {
-                    frag_opcode = Some(frame.opcode);
+                    frag_opcode = Some(opcode);
                     frag_buf.clear();
-                    frag_buf.extend_from_slice(&frame.payload);
+                    frag_buf.extend_from_slice(&frame_buf);
                 }
             }
-            // Continuation frame
             0x0 if frag_opcode.is_some() => {
-                if frag_buf.len().saturating_add(frame.payload.len()) > MAX_WS_MESSAGE_BYTES {
+                if frag_buf.len().saturating_add(frame_buf.len()) > MAX_WS_MESSAGE_BYTES {
                     break;
                 }
-                frag_buf.extend_from_slice(&frame.payload);
-                if frame.fin {
+                frag_buf.extend_from_slice(&frame_buf);
+                if fin {
                     let op = frag_opcode.take();
-                    let bytes = std::mem::take(&mut frag_buf);
                     if op == Some(0x1) {
-                        if let Ok(text) = String::from_utf8(bytes) {
+                        if let Ok(text) = std::str::from_utf8(&frag_buf) {
                             on_event(TransportEvent::Text(text));
                         }
+                    }
+                    frag_buf.clear();
+                    if frag_buf.capacity() > REUSABLE_BUF_SHRINK_THRESHOLD {
+                        frag_buf.shrink_to(64 * 1024);
                     }
                 }
             }
             _ => {}
+        }
+        if frame_buf.capacity() > REUSABLE_BUF_SHRINK_THRESHOLD {
+            frame_buf.clear();
+            frame_buf.shrink_to(256 * 1024);
         }
     }
 
@@ -818,12 +722,28 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
 
+    fn read_http_response_headers(stream: &mut TcpStream) -> Result<(String, Vec<u8>), String> {
+        read_http_response_headers_cancellable(stream, Duration::from_secs(5), None)
+    }
+
+    fn read_frame<R: Read>(reader: &mut PrefixedReader<R>) -> io::Result<(bool, u8, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let (fin, op) = read_frame_into(reader, &mut buf)?;
+        Ok((fin, op, buf))
+    }
+
+    fn owned_event(ev: TransportEvent<'_>) -> Option<String> {
+        match ev {
+            TransportEvent::Text(t) => Some(t.to_string()),
+            TransportEvent::Closed => None,
+        }
+    }
+
     #[test]
     fn close_shuts_down_read_side_after_a_websocket_write_error() {
         use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixStream;
 
-        // A connected socket pair supplies real write and shutdown behavior without a listener.
         let (stream, mut peer) = UnixStream::pair().unwrap();
         let stream = TcpStream::from(OwnedFd::from(stream));
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
@@ -833,7 +753,6 @@ mod tests {
             wake: None,
             handoff: Arc::new((Mutex::new(HandoffState::Running), Condvar::new())),
         };
-        // Preserve the read side while causing a real write failure.
         transport
             .writer
             .lock()
@@ -849,12 +768,11 @@ mod tests {
         transport.close();
         transport.close();
 
-        // The local read must finish even while the peer stays open.
         let _ = peer.write_all(b"new bytes");
         let result = read_side.read(&mut [0]);
         assert!(
             matches!(result, Ok(0))
-                || result.is_err_and(|err| err.kind() == std::io::ErrorKind::NotConnected)
+                || result.is_err_and(|err| err.kind() == io::ErrorKind::NotConnected)
         );
     }
 
@@ -888,11 +806,9 @@ mod tests {
                 .lines()
                 .find_map(|l| {
                     let (k, v) = l.split_once(':')?;
-                    if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
-                        Some(v.trim().to_string())
-                    } else {
-                        None
-                    }
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
                 })
                 .unwrap();
             let accept = expected_ws_accept(&key);
@@ -902,19 +818,16 @@ mod tests {
             sock.write_all(resp.as_bytes()).unwrap();
             sock.flush().unwrap();
 
-            // Read one masked text frame from client
             let mut pr = PrefixedReader::new(Vec::new(), sock.try_clone().unwrap());
-            let f = read_frame(&mut pr).unwrap();
-            assert_eq!(f.opcode, 0x1);
-            assert_eq!(String::from_utf8(f.payload).unwrap(), r#"{"id":1}"#);
+            let (_, op, payload) = read_frame(&mut pr).unwrap();
+            assert_eq!(op, 0x1);
+            assert_eq!(String::from_utf8(payload).unwrap(), r#"{"id":1}"#);
 
-            // Send Ping and verify Pong comes back
             write_server_frame(&mut sock, true, 0x9, b"hi");
-            let pong = read_frame(&mut pr).unwrap();
-            assert_eq!(pong.opcode, 0xA);
-            assert_eq!(pong.payload, b"hi");
+            let (_, pong_op, pong_payload) = read_frame(&mut pr).unwrap();
+            assert_eq!(pong_op, 0xA);
+            assert_eq!(pong_payload, b"hi");
 
-            // Send fragmented text message in 2 frames
             write_server_frame(&mut sock, false, 0x1, b"{\"ok\":");
             write_server_frame(&mut sock, true, 0x0, b"true}");
             write_server_frame(&mut sock, true, 0x8, &[]);
@@ -925,7 +838,7 @@ mod tests {
             &format!("ws://127.0.0.1:{port}/devtools/browser/test"),
             Duration::from_secs(5),
             Arc::new(move |ev| {
-                let _ = tx.send(ev);
+                let _ = tx.send(owned_event(ev));
             }),
         )
         .unwrap();
@@ -935,8 +848,8 @@ mod tests {
         let mut got_closed = false;
         for _ in 0..4 {
             match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
-                TransportEvent::Text(t) => got_text = Some(t),
-                TransportEvent::Closed => {
+                Some(t) => got_text = Some(t),
+                None => {
                     got_closed = true;
                     break;
                 }
@@ -959,7 +872,6 @@ mod tests {
             let (mut sock, _) = listener.accept().unwrap();
             let (_req, _) = read_http_response_headers(&mut sock).unwrap();
             accepted_tx.send(()).unwrap();
-            // Hold HTTP 101 open like Chrome waiting on the Allow dialog until client closes.
             sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let mut buf = [0u8; 64];
             let res = sock.read(&mut buf);
@@ -986,19 +898,9 @@ mod tests {
             .unwrap()
             .err()
             .expect("cancel must return Err");
-        assert!(
-            err.contains("cancelled by disconnect"),
-            "unexpected error: {err}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "cancel took too long: {:?}",
-            started.elapsed()
-        );
-        assert!(
-            eof_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            "Chrome peer socket must see EOF immediately on cancel"
-        );
+        assert!(err.contains("cancelled by disconnect"), "unexpected: {err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(eof_rx.recv_timeout(Duration::from_secs(2)).unwrap());
         server.join().unwrap();
     }
 
@@ -1008,7 +910,6 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
 
         let server = thread::spawn(move || {
-            // Accept ONLY ONE TCP connection — proves zero reconnect / zero Chrome re-Allow.
             let (mut sock, _) = listener.accept().unwrap();
             let (req, _) = read_http_response_headers(&mut sock).unwrap();
             let key = req
@@ -1028,24 +929,13 @@ mod tests {
             sock.flush().unwrap();
 
             let mut pr = PrefixedReader::new(Vec::new(), sock.try_clone().unwrap());
-            let f1 = read_frame(&mut pr).unwrap();
-            assert_eq!(String::from_utf8(f1.payload).unwrap(), r#"{"id":1}"#);
-            write_server_frame(
-                &mut sock,
-                true,
-                0x1,
-                r#"{"id":1,"result":{"v":1}}"#.as_bytes(),
-            );
+            let (_, _, p1) = read_frame(&mut pr).unwrap();
+            assert_eq!(String::from_utf8(p1).unwrap(), r#"{"id":1}"#);
+            write_server_frame(&mut sock, true, 0x1, br#"{"id":1,"result":{"v":1}}"#);
 
-            // After client handoff, frame 2 arrives on the EXACT SAME TCP connection.
-            let f2 = read_frame(&mut pr).unwrap();
-            assert_eq!(String::from_utf8(f2.payload).unwrap(), r#"{"id":2}"#);
-            write_server_frame(
-                &mut sock,
-                true,
-                0x1,
-                r#"{"id":2,"result":{"v":2}}"#.as_bytes(),
-            );
+            let (_, _, p2) = read_frame(&mut pr).unwrap();
+            assert_eq!(String::from_utf8(p2).unwrap(), r#"{"id":2}"#);
+            write_server_frame(&mut sock, true, 0x1, br#"{"id":2,"result":{"v":2}}"#);
             write_server_frame(&mut sock, true, 0x8, &[]);
         });
 
@@ -1054,37 +944,34 @@ mod tests {
             &format!("ws://127.0.0.1:{port}/devtools/browser/handoff"),
             Duration::from_secs(5),
             Arc::new(move |ev| {
-                let _ = tx1.send(ev);
+                let _ = tx1.send(owned_event(ev));
             }),
         )
         .unwrap();
         ws1.send_text(r#"{"id":1}"#).unwrap();
-        match rx1.recv_timeout(Duration::from_secs(2)).unwrap() {
-            TransportEvent::Text(t) => assert_eq!(t, r#"{"id":1,"result":{"v":1}}"#),
-            other => panic!("expected frame 1, got {other:?}"),
-        }
+        assert_eq!(
+            rx1.recv_timeout(Duration::from_secs(2)).unwrap().as_deref(),
+            Some(r#"{"id":1,"result":{"v":1}}"#)
+        );
 
         let (handed_tcp, residual) = ws1.take_handoff().expect("handoff must succeed");
         drop(ws1);
-        assert!(
-            rx1.try_recv().is_err(),
-            "handoff must NOT emit TransportEvent::Closed"
-        );
+        assert!(rx1.try_recv().is_err());
 
         let (tx2, rx2) = mpsc::channel();
         let ws2 = WsTransport::from_adopted(
             handed_tcp,
             residual,
             Arc::new(move |ev| {
-                let _ = tx2.send(ev);
+                let _ = tx2.send(owned_event(ev));
             }),
         )
         .unwrap();
         ws2.send_text(r#"{"id":2}"#).unwrap();
-        match rx2.recv_timeout(Duration::from_secs(2)).unwrap() {
-            TransportEvent::Text(t) => assert_eq!(t, r#"{"id":2,"result":{"v":2}}"#),
-            other => panic!("expected frame 2, got {other:?}"),
-        }
+        assert_eq!(
+            rx2.recv_timeout(Duration::from_secs(2)).unwrap().as_deref(),
+            Some(r#"{"id":2,"result":{"v":2}}"#)
+        );
         server.join().unwrap();
     }
 
@@ -1096,14 +983,13 @@ mod tests {
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let mut pr = PrefixedReader::new(Vec::new(), sock.try_clone().unwrap());
-            let f = read_frame(&mut pr).unwrap();
-            assert_eq!(String::from_utf8(f.payload).unwrap(), r#"{"id":2}"#);
+            let (_, _, p) = read_frame(&mut pr).unwrap();
+            assert_eq!(String::from_utf8(p).unwrap(), r#"{"id":2}"#);
             write_server_frame(&mut sock, true, 0x1, br#"{"from":"socket"}"#);
             write_server_frame(&mut sock, true, 0x8, &[]);
         });
 
         let client = TcpStream::connect(addr).unwrap();
-        // Pre-build a server WebSocket text frame representing bytes already read before handoff.
         let residual_payload = br#"{"from":"residual"}"#;
         let mut residual = vec![0x81u8, residual_payload.len() as u8];
         residual.extend_from_slice(residual_payload);
@@ -1113,20 +999,20 @@ mod tests {
             client,
             residual,
             Arc::new(move |ev| {
-                let _ = tx.send(ev);
+                let _ = tx.send(owned_event(ev));
             }),
         )
         .unwrap();
 
-        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
-            TransportEvent::Text(t) => assert_eq!(t, r#"{"from":"residual"}"#),
-            other => panic!("expected residual frame first, got {other:?}"),
-        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap().as_deref(),
+            Some(r#"{"from":"residual"}"#)
+        );
         ws.send_text(r#"{"id":2}"#).unwrap();
-        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
-            TransportEvent::Text(t) => assert_eq!(t, r#"{"from":"socket"}"#),
-            other => panic!("expected live socket frame second, got {other:?}"),
-        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap().as_deref(),
+            Some(r#"{"from":"socket"}"#)
+        );
         server.join().unwrap();
     }
 }

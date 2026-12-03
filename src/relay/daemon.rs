@@ -1,21 +1,24 @@
-use crate::cdp::client::{CdpClient, InputBatchParams, InputEvent, PollFrameParams};
-use crate::config::{Config, RELAY_VERSION};
+use crate::cdp::client::{CdpClient, FrameReply};
+use crate::cdp::wake::{poll_fd_or_wake, PollOutcome, WakePipe};
+use crate::config::Config;
 use crate::local_io::{
     create_private_directory, effective_uid, owned_directory, read_bounded_line, socket_parent,
 };
 use crate::relay::ipc::{probe_relay_ping, recv_fd, send_fd, verify_same_user};
-use crate::stream::dedup::hash_tabs;
+#[cfg(test)]
+use crate::relay::rpc::dispatch_rpc;
+use crate::relay::rpc::{dispatch_frame_rpc, rpc_response};
 use serde_json::{json, Value};
 use std::fs::{self, File, Metadata, OpenOptions};
 #[cfg(test)]
 use std::io::BufRead;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,11 +28,11 @@ const MAX_RELAY_CONCURRENT_RPCS: usize = 32;
 const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
-struct RelayLimits {
-    clients: usize,
-    request_bytes: usize,
-    rpcs: usize,
-    disconnected_idle_exit: Duration,
+pub struct RelayLimits {
+    pub clients: usize,
+    pub request_bytes: usize,
+    pub rpcs: usize,
+    pub disconnected_idle_exit: Duration,
 }
 
 impl Default for RelayLimits {
@@ -70,7 +73,7 @@ impl Drop for RelaySlot {
 }
 
 #[derive(Debug)]
-enum ServeError {
+pub enum ServeError {
     Owned,
     Failed(String),
 }
@@ -112,9 +115,52 @@ impl Drop for OwnedPath<'_> {
 }
 
 static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+
+#[cfg(target_os = "macos")]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    libc::__error()
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    libc::__errno_location()
+}
 
 extern "C" fn handle_signal(_sig: libc::c_int) {
+    // SAFETY: save and restore thread-local `errno` per POSIX signal-safety(7).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let saved_errno = unsafe { *errno_ptr() };
     SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
+    let fd = SHUTDOWN_WAKE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte = [1u8; 1];
+        // SAFETY: `write(2)` is async-signal-safe and `fd` is a nonblocking WakePipe write end.
+        let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    unsafe {
+        *errno_ptr() = saved_errno;
+    }
+}
+
+struct WakeFdGuard(bool);
+
+impl WakeFdGuard {
+    fn register(enabled: bool, fd: RawFd) -> Self {
+        if enabled {
+            SHUTDOWN_WAKE_FD.store(fd, Ordering::Release);
+        }
+        Self(enabled)
+    }
+}
+
+impl Drop for WakeFdGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            SHUTDOWN_WAKE_FD.store(-1, Ordering::Release);
+        }
+    }
 }
 
 pub fn run_relay_daemon(cfg: &Config) -> Result<(), String> {
@@ -230,7 +276,7 @@ fn serve_relay_socket(
     )
 }
 
-fn serve_relay_socket_with_limits(
+pub fn serve_relay_socket_with_limits(
     sock_path: &Path,
     data_dir: &Path,
     pid_file: Option<&Path>,
@@ -304,7 +350,11 @@ fn serve_relay_socket_with_limits(
     }
 
     let data_dir: Arc<Path> = Arc::from(data_dir);
-    let accept_thread = thread::current();
+    let accept_wake =
+        Arc::new(WakePipe::new().map_err(|err| {
+            ServeError::Failed(format!("Failed creating relay wake pipe: {err}"))
+        })?);
+    let _wake_guard = WakeFdGuard::register(use_global_signals, accept_wake.write_fd());
     let active_clients = Arc::new(AtomicUsize::new(0));
     let in_flight_rpcs = Arc::new(AtomicUsize::new(0));
     let last_activity = Arc::new(Mutex::new(Instant::now()));
@@ -342,7 +392,7 @@ fn serve_relay_socket_with_limits(
                 let rpcs = Arc::clone(&in_flight_rpcs);
                 let activity = Arc::clone(&last_activity);
                 let conn_stop = Arc::clone(&stop_flag);
-                let wake_thread = accept_thread.clone();
+                let wake_pipe = Arc::clone(&accept_wake);
                 let _ = thread::Builder::new()
                     .name("chrome-stream-conn".to_string())
                     .spawn(move || {
@@ -355,7 +405,7 @@ fn serve_relay_socket_with_limits(
                             limits,
                             slot,
                             conn_stop,
-                            Some(wake_thread),
+                            Some(wake_pipe),
                         )
                     });
             }
@@ -372,7 +422,13 @@ fn serve_relay_socket_with_limits(
                 {
                     break;
                 }
-                thread::park_timeout(Duration::from_millis(40));
+                let poll_wait = Duration::from_millis(40)
+                    .min(limits.disconnected_idle_exit.max(Duration::from_millis(1)));
+                if let Ok(PollOutcome::Woken) =
+                    poll_fd_or_wake(listener.as_raw_fd(), accept_wake.read_fd(), Some(poll_wait))
+                {
+                    accept_wake.drain();
+                }
             }
             Err(_) => thread::sleep(Duration::from_millis(50)),
         }
@@ -382,18 +438,86 @@ fn serve_relay_socket_with_limits(
     Ok(())
 }
 
+struct ClientWriteState {
+    stream: BufWriter<UnixStream>,
+    meta_buf: Vec<u8>,
+}
+
 struct ClientWriter {
-    stream: Mutex<UnixStream>,
+    state: Mutex<ClientWriteState>,
     _connection_slot: RelaySlot,
 }
 
 impl ClientWriter {
-    fn write_response(&self, response: Value) {
-        if let Ok(mut stream) = self.stream.lock() {
-            if writeln!(stream, "{response}").is_err() {
-                let _ = stream.shutdown(Shutdown::Both);
+    fn write_response(&self, response: &Value) {
+        if let Ok(mut st) = self.state.lock() {
+            let ok = serde_json::to_writer(&mut st.stream, response)
+                .map_err(io::Error::other)
+                .and_then(|_| st.stream.write_all(b"\n"))
+                .and_then(|_| st.stream.flush())
+                .is_ok();
+            if !ok {
+                let _ = st.stream.get_ref().shutdown(Shutdown::Both);
             }
         }
+    }
+
+    fn write_frame_reply(&self, id: Value, res: Result<FrameReply, String>) {
+        match res {
+            Ok(FrameReply {
+                meta,
+                image_frame: Some(frame),
+            }) if meta
+                .as_object()
+                .is_some_and(|m| !m.contains_key("imageDataUrl"))
+                && frame.is_safe_image_url =>
+            {
+                if let Ok(mut st) = self.state.lock() {
+                    let ClientWriteState { stream, meta_buf } = &mut *st;
+                    meta_buf.clear();
+                    let ok = serde_json::to_writer(&mut *meta_buf, &meta)
+                        .map_err(io::Error::other)
+                        .and_then(|_| {
+                            if meta_buf.starts_with(b"{") && meta_buf.ends_with(b"}") {
+                                meta_buf.pop();
+                                stream.write_all(b"{\"id\":")?;
+                                serde_json::to_writer(&mut *stream, &id)
+                                    .map_err(io::Error::other)?;
+                                stream.write_all(b",\"result\":")?;
+                                stream.write_all(meta_buf)?;
+                                if meta_buf.len() > 1 {
+                                    stream.write_all(b",")?;
+                                }
+                                stream.write_all(b"\"imageDataUrl\":\"")?;
+                                stream.write_all(frame.image_data_url.as_bytes())?;
+                                stream.write_all(b"\"}}\n")?;
+                                stream.flush()
+                            } else {
+                                let fallback = json!({
+                                    "id": id,
+                                    "result": FrameReply { meta, image_frame: Some(frame) }.into_value()
+                                });
+                                serde_json::to_writer(&mut *stream, &fallback)
+                                    .map_err(io::Error::other)?;
+                                stream.write_all(b"\n")?;
+                                stream.flush()
+                            }
+                        })
+                        .is_ok();
+                    if !ok {
+                        let _ = stream.get_ref().shutdown(Shutdown::Both);
+                    }
+                }
+            }
+            Ok(reply) => self.write_response(&json!({ "id": id, "result": reply.into_value() })),
+            Err(err) => self.write_response(&json!({ "id": id, "error": err })),
+        }
+    }
+
+    fn send_handoff_fd(&self, fd: RawFd) -> bool {
+        self.state.lock().ok().is_some_and(|mut st| {
+            st.stream.flush().is_ok() && send_fd(st.stream.get_ref(), fd).is_ok()
+        })
     }
 }
 
@@ -407,13 +531,16 @@ fn handle_client_conn(
     limits: RelayLimits,
     connection_slot: RelaySlot,
     stop_flag: Arc<AtomicBool>,
-    accept_thread: Option<thread::Thread>,
+    accept_wake: Option<Arc<WakePipe>>,
 ) {
     let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
     let writer = Arc::new(ClientWriter {
-        stream: Mutex::new(writer_stream),
+        state: Mutex::new(ClientWriteState {
+            stream: BufWriter::with_capacity(256 * 1024, writer_stream),
+            meta_buf: Vec::with_capacity(2048),
+        }),
         _connection_slot: connection_slot,
     });
     let mut reader = BufReader::new(stream);
@@ -426,7 +553,7 @@ fn handle_client_conn(
             Err(err) => {
                 if err.kind() == io::ErrorKind::InvalidData {
                     writer.write_response(
-                        json!({ "id": null, "error": "Request exceeds maximum allowed size" }),
+                        &json!({ "id": null, "error": "Request exceeds maximum allowed size" }),
                     );
                     let _ = reader.get_ref().shutdown(Shutdown::Both);
                 }
@@ -443,7 +570,7 @@ fn handle_client_conn(
         if method == "export_session" {
             match cdp.export_session() {
                 Ok(exported) => {
-                    writer.write_response(json!({
+                    writer.write_response(&json!({
                         "id": id,
                         "result": { "ok": true, "meta": exported.meta }
                     }));
@@ -453,19 +580,15 @@ fn handle_client_conn(
                     let mut ready_byte = [0u8; 1];
                     let sent_ok = reader.read_exact(&mut ready_byte).is_ok()
                         && ready_byte[0] == b'R'
-                        && writer
-                            .stream
-                            .lock()
-                            .ok()
-                            .is_some_and(|s| send_fd(&s, exported.stream.as_raw_fd()).is_ok());
+                        && writer.send_handoff_fd(exported.stream.as_raw_fd());
                     let mut ack_byte = [0u8; 1];
                     let acked =
                         sent_ok && reader.read_exact(&mut ack_byte).is_ok() && ack_byte[0] == b'A';
                     if acked {
                         drop(exported.stream);
                         stop_flag.store(true, Ordering::SeqCst);
-                        if let Some(thread) = &accept_thread {
-                            thread.unpark();
+                        if let Some(wake) = &accept_wake {
+                            wake.wake();
                         }
                     } else if !cdp.was_revoked_since(exported.revoke_gen) {
                         // Roll back into this relay so Chrome authorization is never dropped.
@@ -476,30 +599,31 @@ fn handle_client_conn(
                     break;
                 }
                 Err(err) => {
-                    writer.write_response(json!({ "id": id, "error": err }));
+                    writer.write_response(&json!({ "id": id, "error": err }));
                     continue;
                 }
             }
         }
         if method == "adopt_session" {
             if !params.is_object() {
-                writer
-                    .write_response(json!({ "id": id, "error": "Invalid adopt_session metadata" }));
+                writer.write_response(
+                    &json!({ "id": id, "error": "Invalid adopt_session metadata" }),
+                );
                 break;
             }
             if cdp.is_connected() || cdp.is_connecting() {
                 writer.write_response(
-                    json!({ "id": id, "error": "Relay already has an active session" }),
+                    &json!({ "id": id, "error": "Relay already has an active session" }),
                 );
                 break;
             }
             if !reader.buffer().is_empty() {
                 writer.write_response(
-                    json!({ "id": id, "error": "Unexpected buffered bytes before FD handoff" }),
+                    &json!({ "id": id, "error": "Unexpected buffered bytes before FD handoff" }),
                 );
                 break;
             }
-            writer.write_response(json!({ "id": id, "result": { "ready": true } }));
+            writer.write_response(&json!({ "id": id, "result": { "ready": true } }));
             let _ = reader
                 .get_ref()
                 .set_read_timeout(Some(Duration::from_secs(2)));
@@ -507,9 +631,10 @@ fn handle_client_conn(
                 .map_err(|e| format!("Failed receiving handed-off FD: {e}"))
                 .and_then(|owned_fd| cdp.adopt_session(TcpStream::from(owned_fd), params));
             match outcome {
-                Ok(()) => writer
-                    .write_response(json!({ "id": id, "result": { "ok": true, "adopted": true } })),
-                Err(err) => writer.write_response(json!({ "id": id, "error": err })),
+                Ok(()) => writer.write_response(
+                    &json!({ "id": id, "result": { "ok": true, "adopted": true } }),
+                ),
+                Err(err) => writer.write_response(&json!({ "id": id, "error": err })),
             }
             break;
         }
@@ -524,21 +649,26 @@ fn handle_client_conn(
                         || events.iter().any(|ev| ev["action"] == "disconnect")
                 }))
         {
-            let reply = rpc_response(&cdp, &data_dir, method, params, id);
-            let should_stop = method == "shutdown" && reply["result"]["stopping"] == true;
-            writer.write_response(reply);
-            if should_stop {
-                stop_flag.store(true, Ordering::SeqCst);
-                if let Some(thread) = &accept_thread {
-                    thread.unpark();
+            if method == "input" {
+                let res = dispatch_frame_rpc(&cdp, method, params);
+                writer.write_frame_reply(id, res);
+            } else {
+                let reply = rpc_response(&cdp, &data_dir, method, params, id);
+                let should_stop = method == "shutdown" && reply["result"]["stopping"] == true;
+                writer.write_response(&reply);
+                if should_stop {
+                    stop_flag.store(true, Ordering::SeqCst);
+                    if let Some(wake) = &accept_wake {
+                        wake.wake();
+                    }
+                    break;
                 }
-                break;
             }
             continue;
         }
         let Some(slot) = RelaySlot::acquire(&in_flight_rpcs, limits.rpcs) else {
             writer.write_response(
-                json!({ "id": id, "error": "Relay busy: too many concurrent requests" }),
+                &json!({ "id": id, "error": "Relay busy: too many concurrent requests" }),
             );
             continue;
         };
@@ -554,284 +684,22 @@ fn handle_client_conn(
             .spawn(move || {
                 let _slot = slot;
                 let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-                let response = rpc_response(&cdp, &data_dir, method, params, id);
-                *activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                rpc_writer.write_response(response);
+                if matches!(method, "poll_frame" | "input") {
+                    let res = dispatch_frame_rpc(&cdp, method, params);
+                    *activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                    rpc_writer.write_frame_reply(id, res);
+                } else {
+                    let response = rpc_response(&cdp, &data_dir, method, params, id);
+                    *activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                    rpc_writer.write_response(&response);
+                }
             });
         if spawn.is_err() {
             writer.write_response(
-                json!({ "id": failed_id, "error": "Relay busy: unable to start request worker" }),
+                &json!({ "id": failed_id, "error": "Relay busy: unable to start request worker" }),
             );
         }
     }
-}
-
-fn rpc_response(
-    cdp: &Arc<CdpClient>,
-    data_dir: &Path,
-    method: &str,
-    params: Value,
-    id: Value,
-) -> Value {
-    match dispatch_rpc(cdp, data_dir, method, params) {
-        Ok(result) => json!({ "id": id, "result": result }),
-        Err(err) => json!({ "id": id, "error": err }),
-    }
-}
-
-fn dispatch_rpc(
-    cdp: &Arc<CdpClient>,
-    data_dir: &Path,
-    method: &str,
-    params: Value,
-) -> Result<Value, String> {
-    let pid = std::process::id();
-    match method {
-        "ping" => Ok(json!({
-            "ok": true,
-            "pid": pid,
-            "version": RELAY_VERSION,
-            "connected": cdp.is_connected(),
-            "connecting": cdp.is_connecting(),
-            "handoff": true,
-        })),
-        "status" => Ok(cdp.status_snapshot(pid, RELAY_VERSION)),
-        "boot_snapshot" => {
-            let qp = params
-                .get("qualityPreset")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty());
-            let rtt = params.get("rttMs").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            Ok(cdp.boot_snapshot(pid, RELAY_VERSION, qp, rtt))
-        }
-        "warm" => {
-            let qp = params
-                .get("qualityPreset")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let rtt = params.get("rttMs").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            cdp.warm_in_background(qp, rtt);
-            Ok(json!({ "ok": true, "connected": cdp.is_connected() }))
-        }
-        "connect" | "launch_remote" => {
-            let qp = params
-                .get("qualityPreset")
-                .and_then(Value::as_str)
-                .unwrap_or("low");
-            let rtt = params.get("rttMs").and_then(Value::as_f64).unwrap_or(0.0);
-            if method == "launch_remote" {
-                cdp.launch_remote(data_dir)
-            } else {
-                match params.get("mode").map(|mode| mode.as_str().unwrap_or("")) {
-                    None => cdp.ensure_connected(),
-                    Some(mode) => cdp.ensure_connected_with_mode(mode),
-                }
-            }
-            .map_err(|e| e.message)?;
-            cdp.resume();
-            let (active_tid, tabs) = cdp
-                .resolve_target_id(cdp.active_target_id().as_deref(), true, true)
-                .map_err(|e| e.message)?;
-            if let Some(tid) = active_tid.as_deref() {
-                if cdp.active_dialog().is_null() {
-                    let _ = cdp.ensure_screencast(tid, qp, rtt);
-                }
-            }
-            if method == "connect" {
-                let connection_mode = cdp.connection_mode();
-                return Ok(json!({
-                    "ok": connection_mode.is_some(),
-                    "connected": connection_mode.is_some(),
-                    "connectionMode": connection_mode,
-                    "remotePort": cdp.connected_remote_port(),
-                    "paused": cdp.is_paused(),
-                    "pauseEpoch": cdp.pause_epoch(),
-                    "screencastPausedIdle": false,
-                    "noTabs": active_tid.is_none(),
-                    "hostname": "localhost",
-                    "locale": crate::i18n::current_lang().as_str(),
-                    "activeTargetId": active_tid,
-                    "dialog": cdp.active_dialog(),
-                    "epoch": cdp.tab_epoch(),
-                    "tabs": tabs,
-                    "tabsHash": hash_tabs(&tabs),
-                    "portFile": cdp.public_port_file(),
-                }));
-            }
-            let mut state = cdp.boot_snapshot(pid, RELAY_VERSION, Some(qp), rtt);
-            state["ok"] = state["connected"].clone();
-            Ok(state)
-        }
-        "tabs" => {
-            let action = params
-                .get("action")
-                .and_then(|v| v.as_str())
-                .unwrap_or("list");
-            let target_id = params
-                .get("targetId")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            let url = params.get("url").and_then(|v| v.as_str()).map(String::from);
-
-            match action {
-                "close" => close_requested_tab(cdp, &params),
-                "switch" => cdp
-                    .dispatch_input_batch(InputBatchParams {
-                        target_id: target_id.clone(),
-                        target_epoch: None,
-                        events: vec![InputEvent {
-                            action: "switch_tab".into(),
-                            target_id,
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    })
-                    .map_err(|e| e.message),
-                "new" => cdp
-                    .dispatch_input_batch(InputBatchParams {
-                        target_id: None,
-                        target_epoch: None,
-                        events: vec![InputEvent {
-                            action: "new_tab".into(),
-                            url,
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    })
-                    .map_err(|e| e.message),
-                _ => {
-                    if !cdp.is_connected() {
-                        return Ok(json!({
-                            "ok": false,
-                            "connected": false,
-                            "activeTargetId": Value::Null,
-                            "epoch": cdp.tab_epoch(),
-                            "tabs": [],
-                            "tabsHash": "empty",
-                        }));
-                    }
-                    let tabs = cdp.list_tabs(true).map_err(|e| e.message)?;
-                    Ok(json!({
-                        "ok": true,
-                        "connected": cdp.is_connected(),
-                        "activeTargetId": cdp.active_target_id(),
-                        "epoch": cdp.tab_epoch(),
-                        "tabs": tabs,
-                        "tabsHash": hash_tabs(&tabs),
-                    }))
-                }
-            }
-        }
-        "poll_frame" => {
-            let parsed: PollFrameParams = serde_json::from_value(params).unwrap_or_default();
-            cdp.poll_frame(parsed).map_err(|e| e.message)
-        }
-        "input" => {
-            let parsed: InputBatchParams = serde_json::from_value(params)
-                .map_err(|err| format!("Invalid input batch: {err}"))?;
-            cdp.dispatch_input_batch(parsed).map_err(|e| e.message)
-        }
-        "navigate" => {
-            let nav_action = params
-                .get("action")
-                .and_then(|v| v.as_str())
-                .unwrap_or("goto");
-            let target_id = params
-                .get("targetId")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            let url = params.get("url").and_then(|v| v.as_str()).map(String::from);
-            let mapped = match nav_action {
-                "back" => "back",
-                "forward" => "forward",
-                "reload" => "reload",
-                _ => "navigate",
-            };
-            cdp.dispatch_input_batch(InputBatchParams {
-                target_id: target_id.clone(),
-                target_epoch: params.get("targetEpoch").and_then(Value::as_u64),
-                events: vec![InputEvent {
-                    action: mapped.into(),
-                    target_id,
-                    url,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            })
-            .map_err(|e| e.message)
-        }
-        "close_tab" => close_requested_tab(cdp, &params),
-        "pause" | "resume" => {
-            if method == "pause" {
-                cdp.pause();
-            } else {
-                cdp.resume();
-            }
-            let (connected, paused, pause_epoch) = cdp.pause_status();
-            Ok(json!({
-                "ok": true,
-                "connected": connected,
-                "connectionMode": cdp.connection_mode(),
-                "remotePort": cdp.connected_remote_port(),
-                "paused": paused,
-                "pauseEpoch": pause_epoch,
-                "portFile": cdp.public_port_file(),
-            }))
-        }
-        "disconnect" => {
-            let mode = params
-                .get("mode")
-                .map_or("revoke", |mode| mode.as_str().unwrap_or(""));
-            match mode {
-                "standby" => cdp.pause(),
-                "revoke" => cdp.disconnect(),
-                _ => return Err("Invalid disconnect mode. Expected standby or revoke.".into()),
-            }
-            let (connected, paused, pause_epoch) = cdp.pause_status();
-            Ok(json!({
-                "ok": true,
-                "connected": connected,
-                "connectionMode": cdp.connection_mode(),
-                "remotePort": cdp.connected_remote_port(),
-                "paused": paused,
-                "standby": mode == "standby" && paused,
-                "mode": mode,
-                "pauseEpoch": pause_epoch,
-                "screencastPausedIdle": false,
-                "portFile": cdp.public_port_file(),
-                "locale": crate::i18n::current_lang().as_str(),
-            }))
-        }
-        "shutdown" => {
-            let force = params.get("force").and_then(Value::as_bool) == Some(true);
-            if !force && (cdp.is_connected() || cdp.is_connecting()) {
-                Ok(json!({
-                    "ok": false,
-                    "stopping": false,
-                    "connected": true,
-                    "reason": "active_session",
-                }))
-            } else {
-                Ok(json!({
-                    "ok": true,
-                    "stopping": true,
-                }))
-            }
-        }
-        other => Err(format!("Unknown relay method: {other}")),
-    }
-}
-
-fn close_requested_tab(cdp: &Arc<CdpClient>, params: &Value) -> Result<Value, String> {
-    let target_id = params["targetId"].as_str();
-    let epoch = match &params["targetEpoch"] {
-        Value::Null => None,
-        value => Some(value.as_u64().ok_or("Invalid targetEpoch for close_tab")?),
-    };
-    let quality = params["qualityPreset"].as_str();
-    cdp.close_tab(target_id, epoch, quality)
-        .map_err(|err| err.message)
 }
 
 #[cfg(test)]
@@ -844,7 +712,7 @@ mod tests {
 
     struct SimpleMockWs {
         open: AtomicBool,
-        on_event: Arc<dyn Fn(TransportEvent) + Send + Sync>,
+        on_event: Arc<dyn Fn(TransportEvent<'_>) + Send + Sync>,
     }
 
     impl CdpTransport for SimpleMockWs {
@@ -863,9 +731,8 @@ mod tests {
                 "Page.captureScreenshot" => json!({ "data": "QUFBQQ==" }),
                 _ => json!({}),
             };
-            (self.on_event)(TransportEvent::Text(
-                json!({ "id": id, "result": res }).to_string(),
-            ));
+            let payload = json!({ "id": id, "result": res }).to_string();
+            (self.on_event)(TransportEvent::Text(&payload));
             Ok(())
         }
         fn is_open(&self) -> bool {
@@ -964,7 +831,7 @@ mod tests {
     }
 
     fn mock_transport(
-        on_event: Arc<dyn Fn(TransportEvent) + Send + Sync>,
+        on_event: Arc<dyn Fn(TransportEvent<'_>) + Send + Sync>,
     ) -> Arc<dyn CdpTransport> {
         Arc::new(SimpleMockWs {
             open: AtomicBool::new(true),

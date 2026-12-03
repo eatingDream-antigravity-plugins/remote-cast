@@ -9,7 +9,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "node build.ts",
-    "test": "node --test net-policy.test.ts test/panel.test.ts"
+    "test": "node --test net-policy.test.ts test/panel.test.ts test/invariants.test.ts"
   },
   "devDependencies": {
     "@types/node": "26.6.11",

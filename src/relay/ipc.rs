@@ -1,18 +1,30 @@
 use crate::config::Config;
+use crate::local_io::read_bounded_line;
 #[cfg(not(test))]
-use crate::local_io::create_private_directory;
-use crate::local_io::{effective_uid, owned_directory, read_bounded_line, socket_parent};
+use crate::local_io::{create_private_directory, socket_parent};
+#[cfg(not(test))]
+use crate::relay::handoff::terminate_legacy_relay;
+pub use crate::relay::handoff::{
+    adopt_session_into_relay, export_session_from_relay, probe_relay_ping, read_probe_reply,
+    recv_fd, send_fd, should_handoff_relay, should_recycle_relay, verify_same_user,
+    MAX_HANDOFF_RESPONSE_BYTES, MAX_PROBE_RESPONSE_BYTES,
+};
+use crate::relay::handoff::{
+    connect_socket, send_shutdown_rpc, wait_for_relay_exit, ShutdownOutcome,
+};
+use crate::stream::dedup::SAFE_B64_LUT;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 #[cfg(not(test))]
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+#[cfg(not(test))]
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(not(test))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,581 +32,143 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Relay RPC response carrying either a plain JSON `Value` or a metadata `Value`
+/// paired with an out-of-band `Arc<str>` image data URL to avoid copying 150+ KiB
+/// frames through `serde_json::Value` trees.
+#[derive(Debug, Clone)]
+pub enum RelayReply {
+    Value(Value),
+    WithImage {
+        meta: Value,
+        image_data_url: Arc<str>,
+    },
+}
+
+impl RelayReply {
+    pub fn into_value(self) -> Value {
+        match self {
+            Self::Value(val) => val,
+            Self::WithImage {
+                mut meta,
+                image_data_url,
+            } => {
+                meta["imageDataUrl"] = json!(image_data_url.as_ref());
+                meta
+            }
+        }
+    }
+
+    pub fn split(self) -> (Value, Option<Arc<str>>) {
+        match self {
+            Self::Value(val) => (val, None),
+            Self::WithImage {
+                meta,
+                image_data_url,
+            } => (meta, Some(image_data_url)),
+        }
+    }
+}
+
 pub trait RelayBackend: Send + Sync {
     fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String>;
+
+    fn call_reply(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<RelayReply, String> {
+        self.call(method, params, timeout).map(RelayReply::Value)
+    }
+
     fn warm(&self) -> Result<(), String> {
         Ok(())
     }
 }
 
-const MAX_PROBE_RESPONSE_BYTES: usize = 64 * 1024;
-const MAX_HANDOFF_RESPONSE_BYTES: usize = 512 * 1024;
-const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const FD_SENTINEL: u8 = b'F';
-
-#[repr(C)]
-struct CmsgBuf {
-    _align: [usize; 0],
-    buf: [u8; 64],
-}
-
-pub(crate) fn send_fd(stream: &UnixStream, fd: RawFd) -> io::Result<()> {
-    let mut byte = [FD_SENTINEL];
-    let mut iov = libc::iovec {
-        iov_base: byte.as_mut_ptr().cast(),
-        iov_len: 1,
-    };
-    let mut cmsg_storage = CmsgBuf {
-        _align: [],
-        buf: [0u8; 64],
-    };
-    // SAFETY: CMSG_SPACE/CMSG_LEN compute standard POSIX ancillary sizes for one RawFd.
-    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as _) } as usize;
-    let cmsg_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<RawFd>() as _) };
-    if space > cmsg_storage.buf.len() {
-        return Err(io::Error::other("SCM_RIGHTS control buffer too small"));
+/// Parses one NDJSON relay reply line. When the relay streams a trailing
+/// `,"imageDataUrl":"data:image/..."}}` field, splices the validated base64 data URL
+/// out into an `Arc<str>` so `serde_json` only parses the ~600-byte metadata envelope.
+pub fn parse_relay_reply_line(
+    line: &mut Vec<u8>,
+    meta_buf: &mut Vec<u8>,
+) -> Option<(u64, Result<RelayReply, String>)> {
+    while matches!(line.last(), Some(b'\n' | b'\r')) {
+        line.pop();
     }
-    // SAFETY: msghdr is valid when zero-initialized and populated with live stack buffers.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_storage.buf.as_mut_ptr().cast();
-    msg.msg_controllen = space as _;
-
-    // SAFETY: msg_control points to aligned writable storage of size `space`.
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&msg);
-        if cmsg.is_null() {
-            return Err(io::Error::other("Missing SCM_RIGHTS control header"));
-        }
-        (*cmsg).cmsg_level = libc::SOL_SOCKET;
-        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = cmsg_len as _;
-        std::ptr::copy_nonoverlapping(
-            &fd as *const RawFd as *const u8,
-            libc::CMSG_DATA(cmsg),
-            std::mem::size_of::<RawFd>(),
-        );
-        msg.msg_controllen = cmsg_len as _;
+    if line.is_empty() {
+        return None;
     }
 
-    loop {
-        // SAFETY: stream fd and msg pointers remain valid for the duration of sendmsg.
-        let rc = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
+    const KEY_PREFIX_LEN: usize = b",\"imageDataUrl\":\"".len();
+    const IMAGE_PREFIXES: &[&[u8]] = &[
+        b",\"imageDataUrl\":\"data:image/jpeg;base64,",
+        b",\"imageDataUrl\":\"data:image/webp;base64,",
+        b",\"imageDataUrl\":\"data:image/png;base64,",
+    ];
+    if line.len() > 44 && line.ends_with(b"\"}}") {
+        let val_end = line.len() - 3;
+        let mut b64_start = val_end;
+        while b64_start > 0 && SAFE_B64_LUT[line[b64_start - 1] as usize] {
+            b64_start -= 1;
         }
-        if rc == 1 {
-            return Ok(());
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::WriteZero,
-            "Short sendmsg during FD handoff",
-        ));
-    }
-}
-
-// `msg_controllen` and `cmsg_len` are `u32` on macOS/musl and `usize` on Linux glibc.
-#[allow(clippy::unnecessary_cast)]
-pub(crate) fn recv_fd(stream: &UnixStream) -> io::Result<OwnedFd> {
-    let mut byte = [0u8; 1];
-    let mut iov = libc::iovec {
-        iov_base: byte.as_mut_ptr().cast(),
-        iov_len: 1,
-    };
-    let mut cmsg_storage = CmsgBuf {
-        _align: [],
-        buf: [0u8; 64],
-    };
-    #[cfg(target_os = "linux")]
-    let flags = libc::MSG_CMSG_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
-    let flags = 0;
-
-    let mut msg: libc::msghdr;
-    loop {
-        cmsg_storage.buf.fill(0);
-        // SAFETY: zeroed msghdr populated with valid stack buffers.
-        msg = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cmsg_storage.buf.as_mut_ptr().cast();
-        msg.msg_controllen = cmsg_storage.buf.len() as _;
-
-        // SAFETY: stream fd and msg buffers are valid for recvmsg.
-        let rc = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, flags) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if rc == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "EOF waiting for handed-off FD",
-            ));
-        }
-        break;
-    }
-
-    let mut received: Option<OwnedFd> = None;
-    let truncated = (msg.msg_flags & libc::MSG_CTRUNC) != 0;
-    let ctrl_start = cmsg_storage.buf.as_ptr() as usize;
-    let ctrl_len = (msg.msg_controllen as usize).min(cmsg_storage.buf.len());
-    let ctrl_end = ctrl_start.saturating_add(ctrl_len);
-    // SAFETY: walk kernel-populated cmsg headers strictly clamped within `ctrl_end`.
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-        while !cmsg.is_null() {
-            let cmsg_addr = cmsg as usize;
-            if cmsg_addr < ctrl_start || cmsg_addr >= ctrl_end {
-                break;
-            }
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let data_ptr = libc::CMSG_DATA(cmsg);
-                let data_addr = data_ptr as usize;
-                let cmsg_end = cmsg_addr
-                    .saturating_add((*cmsg).cmsg_len as usize)
-                    .min(ctrl_end);
-                let data_len = cmsg_end.saturating_sub(data_addr);
-                let count = data_len / std::mem::size_of::<RawFd>();
-                for i in 0..count {
-                    let mut raw_fd: RawFd = -1;
-                    std::ptr::copy_nonoverlapping(
-                        data_ptr.add(i * std::mem::size_of::<RawFd>()),
-                        &mut raw_fd as *mut RawFd as *mut u8,
-                        std::mem::size_of::<RawFd>(),
-                    );
-                    if raw_fd >= 0 {
-                        let fd_flags = libc::fcntl(raw_fd, libc::F_GETFD);
-                        if fd_flags >= 0 {
-                            let _ = libc::fcntl(raw_fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
-                        }
-                        let owned = OwnedFd::from_raw_fd(raw_fd);
-                        if received.is_none() {
-                            received = Some(owned);
+        if b64_start < val_end {
+            if let Some(&prefix) = IMAGE_PREFIXES
+                .iter()
+                .find(|p| b64_start >= p.len() && &line[b64_start - p.len()..b64_start] == **p)
+            {
+                let cut = b64_start - prefix.len();
+                let url_start = cut + KEY_PREFIX_LEN;
+                // SAFETY: `prefix` is pure ASCII and every byte in `b64_start..val_end` matched `SAFE_B64_LUT`.
+                let img_str = unsafe { std::str::from_utf8_unchecked(&line[url_start..val_end]) };
+                meta_buf.clear();
+                meta_buf.reserve(cut + 2);
+                meta_buf.extend_from_slice(&line[..cut]);
+                meta_buf.extend_from_slice(b"}}");
+                if let Ok(mut parsed) = serde_json::from_slice::<Value>(meta_buf) {
+                    let no_err = parsed.get("error").is_none() || parsed["error"].is_null();
+                    if let (Some(id), Some(res_obj), true) =
+                        (parsed["id"].as_u64(), parsed["result"].as_object(), no_err)
+                    {
+                        if !res_obj.contains_key("imageDataUrl") {
+                            let image_data_url: Arc<str> = Arc::from(img_str);
+                            let meta = parsed["result"].take();
+                            return Some((
+                                id,
+                                Ok(RelayReply::WithImage {
+                                    meta,
+                                    image_data_url,
+                                }),
+                            ));
                         }
                     }
                 }
             }
-            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
         }
     }
 
-    if truncated {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Truncated control message during FD handoff",
-        ));
-    }
-    if byte[0] != FD_SENTINEL {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Unexpected sentinel byte during FD handoff",
-        ));
-    }
-    received.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Missing SCM_RIGHTS descriptor in FD handoff",
-        )
-    })
-}
-
-pub fn verify_same_user(stream: &UnixStream) -> io::Result<()> {
-    verify_peer_uid(stream, effective_uid())
-}
-
-fn verify_peer_uid(stream: &UnixStream, uid: libc::uid_t) -> io::Result<()> {
-    if peer_uid(stream)? != uid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Relay peer must belong to the current user",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
-    let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: cred points to len writable bytes and the socket fd is valid.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            cred.as_mut_ptr().cast(),
-            &mut len,
-        )
+    let mut msg = serde_json::from_slice::<Value>(line).ok()?;
+    let id = msg["id"].as_u64()?;
+    let reply = match msg["error"].as_str() {
+        Some(err) => Err(err.to_string()),
+        None => Ok(RelayReply::Value(msg["result"].take())),
     };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if len as usize != std::mem::size_of::<libc::ucred>() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid relay peer credentials",
-        ));
-    }
-    // SAFETY: successful getsockopt initialized the complete structure.
-    Ok(unsafe { cred.assume_init() }.uid)
+    Some((id, reply))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
-    let mut uid = 0;
-    let mut gid = 0;
-    // SAFETY: both output pointers and the socket fd are valid.
-    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(uid)
+#[derive(Serialize)]
+struct RpcRequest<'a> {
+    id: u64,
+    method: &'a str,
+    params: &'a Value,
 }
 
-fn connect_socket(sock_path: &Path) -> io::Result<UnixStream> {
-    owned_directory(socket_parent(sock_path), false)?;
-    let metadata = fs::symlink_metadata(sock_path)?;
-    if !metadata.file_type().is_socket()
-        || metadata.uid() != effective_uid()
-        || metadata.mode() & 0o777 != 0o600
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Unsafe relay socket",
-        ));
-    }
-    let stream = UnixStream::connect(sock_path)?;
-    verify_same_user(&stream)?;
-    Ok(stream)
-}
-
-/// Quick one-shot probe used by doctor and relay startup deduplication.
-pub fn probe_relay_ping(sock_path: &Path) -> io::Result<Value> {
-    let mut stream = connect_socket(sock_path)?;
-    stream.set_read_timeout(Some(Duration::from_millis(600)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(400)))?;
-    writeln!(
-        stream,
-        "{}",
-        json!({ "id": 0, "method": "ping", "params": {} })
-    )?;
-    read_probe_reply(&mut BufReader::new(stream))
-}
-
-fn read_probe_reply(reader: &mut impl BufRead) -> io::Result<Value> {
-    let mut line = Vec::new();
-    read_bounded_line(reader, &mut line, MAX_PROBE_RESPONSE_BYTES)?;
-    let mut parsed: Value = serde_json::from_slice(&line)?;
-    if parsed["id"] == 0 && parsed["result"]["ok"] == true {
-        return Ok(parsed["result"].take());
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "Invalid relay probe reply",
-    ))
-}
-
-pub(crate) fn should_recycle_relay(ping: &Value, expected_version: &str) -> bool {
-    let connected = ping
-        .get("connected")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let connecting = ping
-        .get("connecting")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if connected || connecting {
-        return false;
-    }
-    let version = ping.get("version").and_then(Value::as_str).unwrap_or("");
-    version != expected_version
-}
-
-pub(crate) fn should_handoff_relay(ping: &Value, expected_version: &str) -> bool {
-    let connected = ping
-        .get("connected")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let connecting = ping
-        .get("connecting")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let handoff = ping
-        .get("handoff")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let version = ping.get("version").and_then(Value::as_str).unwrap_or("");
-    connected && !connecting && handoff && version != expected_version
-}
-
-pub(crate) fn export_session_from_relay(sock_path: &Path) -> io::Result<(OwnedFd, Value)> {
-    let mut stream = connect_socket(sock_path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    writeln!(
-        stream,
-        "{}",
-        json!({ "id": 0, "method": "export_session", "params": {} })
-    )?;
-    let mut reader = BufReader::new(stream);
-    let mut line = Vec::new();
-    read_bounded_line(&mut reader, &mut line, MAX_HANDOFF_RESPONSE_BYTES)?;
-    let mut parsed: Value = serde_json::from_slice(&line)?;
-    if parsed["id"] != 0 || parsed["result"]["ok"] != true || !parsed["result"]["meta"].is_object()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            parsed["error"]
-                .as_str()
-                .unwrap_or("Relay declined live session export"),
-        ));
-    }
-    let meta = parsed["result"]["meta"].take();
-    let mut stream = reader.into_inner();
-    stream.write_all(b"R")?;
-    stream.flush()?;
-    let fd = recv_fd(&stream)?;
-    stream.write_all(b"A")?;
-    let _ = stream.flush();
-    Ok((fd, meta))
-}
-
-pub(crate) fn adopt_session_into_relay(
-    sock_path: &Path,
-    fd: RawFd,
-    meta: &Value,
-) -> io::Result<()> {
-    let mut stream = connect_socket(sock_path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    writeln!(
-        stream,
-        "{}",
-        json!({ "id": 0, "method": "adopt_session", "params": meta })
-    )?;
-    let mut reader = BufReader::new(stream);
-    let mut line = Vec::new();
-    read_bounded_line(&mut reader, &mut line, MAX_PROBE_RESPONSE_BYTES)?;
-    let parsed: Value = serde_json::from_slice(&line)?;
-    if parsed["id"] != 0 || parsed["result"]["ready"] != true {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            parsed["error"]
-                .as_str()
-                .unwrap_or("New relay declined session adoption"),
-        ));
-    }
-    let stream = reader.into_inner();
-    send_fd(&stream, fd)?;
-    let mut reader = BufReader::new(stream);
-    read_bounded_line(&mut reader, &mut line, MAX_PROBE_RESPONSE_BYTES)?;
-    let done: Value = serde_json::from_slice(&line)?;
-    if done["id"] != 0 || done["result"]["adopted"] != true {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            done["error"]
-                .as_str()
-                .unwrap_or("New relay failed adopting Chrome session"),
-        ));
-    }
-    Ok(())
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ShutdownOutcome {
-    Stopping,
-    ActiveSession,
-    Unsupported,
-    Error,
-}
-
-fn is_unknown_method_error(err: &Value) -> bool {
-    let msg = err
-        .as_str()
-        .or_else(|| err.get("message").and_then(Value::as_str))
-        .unwrap_or("");
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("unknown relay method")
-        || lower.contains("unknown method")
-        || lower.contains("method not found")
-}
-
-fn parse_shutdown_response(parsed: &Value) -> ShutdownOutcome {
-    if parsed["id"] != 0 {
-        return ShutdownOutcome::Error;
-    }
-    if let Some(err) = parsed.get("error").filter(|e| !e.is_null()) {
-        return if is_unknown_method_error(err) {
-            ShutdownOutcome::Unsupported
-        } else {
-            ShutdownOutcome::Error
-        };
-    }
-    let result = &parsed["result"];
-    if result["ok"] == true && result["stopping"] == true {
-        return ShutdownOutcome::Stopping;
-    }
-    if result["reason"] == "active_session" || result["connected"] == true {
-        return ShutdownOutcome::ActiveSession;
-    }
-    ShutdownOutcome::Error
-}
-
-fn send_shutdown_rpc(sock_path: &Path) -> io::Result<ShutdownOutcome> {
-    let mut stream = connect_socket(sock_path)?;
-    stream.set_read_timeout(Some(Duration::from_millis(600)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(400)))?;
-    writeln!(
-        stream,
-        "{}",
-        json!({ "id": 0, "method": "shutdown", "params": {} })
-    )?;
-    let mut line = Vec::new();
-    read_bounded_line(
-        &mut BufReader::new(stream),
-        &mut line,
-        MAX_PROBE_RESPONSE_BYTES,
-    )?;
-    let parsed: Value = serde_json::from_slice(&line)?;
-    Ok(parse_shutdown_response(&parsed))
-}
-
-fn wait_for_relay_exit(sock_path: &Path, old_pid: Option<u64>, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    let is_gone = || {
-        if !sock_path.exists() {
-            return true;
-        }
-        match probe_relay_ping(sock_path) {
-            Ok(ping) => old_pid.is_some_and(|old| {
-                ping.get("pid")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|new_pid| new_pid != old)
-            }),
-            Err(err) => matches!(
-                err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ),
-        }
-    };
-    while Instant::now() < deadline {
-        if is_gone() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    is_gone()
-}
-
-fn is_relay_command_line(cmd: &str) -> bool {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    for (idx, _) in trimmed.match_indices("relay") {
-        let before = &trimmed[..idx];
-        if !before.ends_with(char::is_whitespace) {
-            continue;
-        }
-        let after = &trimmed[idx + "relay".len()..];
-        if !after.is_empty() && !after.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let exe = before.trim_end();
-        let exe = exe
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .or_else(|| exe.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-            .unwrap_or(exe);
-        if exe == "chrome-stream-mcp" {
-            return true;
-        }
-        if exe.ends_with("/chrome-stream-mcp")
-            && (!exe.contains(char::is_whitespace) || (exe.starts_with('/') && !exe.contains(" /")))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(not(test))]
-fn ps_program() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "/bin/ps"
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if std::path::Path::new("/bin/ps").exists() {
-            "/bin/ps"
-        } else {
-            "/usr/bin/ps"
-        }
-    }
-}
-
-#[cfg(not(test))]
-fn verify_relay_process(pid: libc::pid_t) -> bool {
-    let Ok(output) = Command::new(ps_program())
-        .args(["-o", "uid=,command=", "-p", &pid.to_string()])
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let Some(line) = stdout.lines().find(|l| !l.trim().is_empty()) else {
-        return false;
-    };
-    let mut parts = line.trim_start().splitn(2, char::is_whitespace);
-    let Some(uid_str) = parts.next() else {
-        return false;
-    };
-    let Some(cmd) = parts.next() else {
-        return false;
-    };
-    let Ok(uid) = uid_str.trim().parse::<u32>() else {
-        return false;
-    };
-    if uid != effective_uid() as u32 {
-        return false;
-    }
-    is_relay_command_line(cmd)
-}
-
-#[cfg(not(test))]
-fn terminate_legacy_relay(ping: &Value) -> bool {
-    let Some(raw_pid) = ping.get("pid").and_then(Value::as_u64) else {
-        return false;
-    };
-    let Ok(pid) = libc::pid_t::try_from(raw_pid) else {
-        return false;
-    };
-    if pid <= 1 || pid as u32 == std::process::id() {
-        return false;
-    }
-    if !verify_relay_process(pid) {
-        return false;
-    }
-    // SAFETY: pid > 1, != current PID, and verified via ps to match effective_uid() and `chrome-stream-mcp` `relay`.
-    unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
-}
-
-type PendingReplies = HashMap<u64, mpsc::Sender<Result<Value, String>>>;
+type PendingReplies = HashMap<u64, mpsc::Sender<Result<RelayReply, String>>>;
 
 struct ActiveConn {
-    writer: Mutex<UnixStream>,
+    writer: Mutex<(UnixStream, Vec<u8>)>,
     open: AtomicBool,
     pending: Mutex<PendingReplies>,
 }
@@ -661,6 +235,7 @@ impl RelayClient {
 
     #[cfg(not(test))]
     fn spawn_relay(&self) -> Result<(), String> {
+        crate::kit::test_guard::ensure_not_in_test("spawn relay")?;
         let sock_dir = socket_parent(&self.sock_path);
         create_private_directory(&self.data_dir)
             .map_err(|e| format!("Could not prepare relay data directory: {e}"))?;
@@ -708,8 +283,9 @@ impl RelayClient {
         let reader_stream = stream
             .try_clone()
             .map_err(|e| format!("Failed cloning relay Unix socket: {e}"))?;
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let active = Arc::new(ActiveConn {
-            writer: Mutex::new(stream),
+            writer: Mutex::new((stream, Vec::with_capacity(1024))),
             open: AtomicBool::new(true),
             pending: Mutex::new(HashMap::new()),
         });
@@ -718,26 +294,20 @@ impl RelayClient {
         thread::Builder::new()
             .name("chrome-stream-ipc".to_string())
             .spawn(move || {
-                let mut reader = BufReader::new(reader_stream);
-                let mut line = Vec::new();
+                let mut reader = BufReader::with_capacity(256 * 1024, reader_stream);
+                let mut line = Vec::with_capacity(256 * 1024);
+                let mut meta_buf = Vec::with_capacity(2048);
                 let reason = loop {
                     match read_bounded_line(&mut reader, &mut line, MAX_RPC_RESPONSE_BYTES) {
                         Ok(0) => break "Local CDP relay connection closed".to_string(),
                         Err(err) => break format!("Local CDP relay response read failed: {err}"),
                         Ok(_) => {}
                     }
-                    let Ok(mut msg) = serde_json::from_slice::<Value>(&line) else {
-                        continue;
-                    };
-                    let Some(id) = msg["id"].as_u64() else {
+                    let Some((id, reply)) = parse_relay_reply_line(&mut line, &mut meta_buf) else {
                         continue;
                     };
                     let tx = connection.pending.lock().unwrap().remove(&id);
                     if let Some(tx) = tx {
-                        let reply = match msg["error"].as_str() {
-                            Some(err) => Err(err.to_string()),
-                            None => Ok(msg["result"].take()),
-                        };
                         let _ = tx.send(reply);
                     }
                 };
@@ -796,22 +366,16 @@ impl RelayClient {
         &self,
         expected_version: &str,
     ) -> Result<Arc<ActiveConn>, String> {
-        {
-            let guard = self.conn.lock().unwrap();
-            if let Some(active) = guard.as_ref() {
-                if active.open.load(Ordering::SeqCst) {
-                    return Ok(Arc::clone(active));
-                }
+        if let Some(active) = self.conn.lock().unwrap().as_ref() {
+            if active.open.load(Ordering::SeqCst) {
+                return Ok(Arc::clone(active));
             }
         }
 
         let _lock = self.connect_lock.lock().unwrap();
-        {
-            let guard = self.conn.lock().unwrap();
-            if let Some(active) = guard.as_ref() {
-                if active.open.load(Ordering::SeqCst) {
-                    return Ok(Arc::clone(active));
-                }
+        if let Some(active) = self.conn.lock().unwrap().as_ref() {
+            if active.open.load(Ordering::SeqCst) {
+                return Ok(Arc::clone(active));
             }
         }
 
@@ -940,6 +504,16 @@ impl RelayBackend for RelayClient {
     }
 
     fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        self.call_reply(method, params, timeout)
+            .map(RelayReply::into_value)
+    }
+
+    fn call_reply(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<RelayReply, String> {
         for attempt in 0..2 {
             let active = self.ensure_connected()?;
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -952,17 +526,25 @@ impl RelayBackend for RelayClient {
                 pending.insert(id, tx);
             }
 
-            let payload = format!(
-                "{}\n",
-                json!({ "id": id, "method": method, "params": params })
-            );
             let write_res = {
-                let mut w = active.writer.lock().unwrap();
-                let result = w
-                    .set_write_timeout(Some(Duration::from_secs(5)))
-                    .and_then(|_| w.write_all(payload.as_bytes()));
+                let mut guard = active.writer.lock().unwrap();
+                let (ref mut stream, ref mut buf) = *guard;
+                buf.clear();
+                let ser = serde_json::to_writer(
+                    &mut *buf,
+                    &RpcRequest {
+                        id,
+                        method,
+                        params: &params,
+                    },
+                )
+                .map_err(io::Error::other);
+                let result = ser.and_then(|_| {
+                    buf.push(b'\n');
+                    stream.write_all(buf)
+                });
                 if result.is_err() {
-                    let _ = w.shutdown(Shutdown::Both);
+                    let _ = stream.shutdown(Shutdown::Both);
                 }
                 result
             };
@@ -995,7 +577,10 @@ impl RelayBackend for RelayClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use crate::local_io::effective_uid;
+    use crate::relay::handoff::{is_relay_command_line, parse_shutdown_response, verify_peer_uid};
+    use std::fs;
+    use std::io::{BufRead, Cursor};
 
     #[test]
     fn rejects_untrusted_socket_parents_and_checks_peer_uid() {
@@ -1163,7 +748,6 @@ mod tests {
         fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).unwrap();
 
         let server = thread::spawn(move || {
-            // Connection 1: busy error
             let (mut s1, _) = listener.accept().unwrap();
             let mut req = String::new();
             BufReader::new(&s1).read_line(&mut req).unwrap();
@@ -1174,7 +758,6 @@ mod tests {
             )
             .unwrap();
 
-            // Connection 2: silent timeout
             let (s2, _) = listener.accept().unwrap();
             thread::sleep(Duration::from_millis(800));
             drop(s2);
@@ -1325,5 +908,32 @@ mod tests {
         assert_eq!(&msg, b"ping");
         adopted.write_all(b"pong").unwrap();
         peer_srv.join().unwrap();
+    }
+
+    #[test]
+    fn parse_relay_reply_line_splices_trailing_image_and_resists_spoofed_titles() {
+        let mut meta_buf = Vec::new();
+        let mut line = br#"{"id":7,"result":{"changed":true,"title":"evil,\"imageDataUrl\":\"data:image/jpeg;base64,FAKE\"","imageDataUrl":"data:image/jpeg;base64,QUFB"}}"#.to_vec();
+        let (id, reply) = parse_relay_reply_line(&mut line, &mut meta_buf).unwrap();
+        assert_eq!(id, 7);
+        match reply.unwrap() {
+            RelayReply::WithImage {
+                meta,
+                image_data_url,
+            } => {
+                assert_eq!(meta["changed"], true);
+                assert_eq!(image_data_url.as_ref(), "data:image/jpeg;base64,QUFB");
+                assert!(meta["title"].as_str().unwrap().contains("FAKE"));
+            }
+            RelayReply::Value(v) => panic!("expected WithImage fast path, got {v}"),
+        }
+
+        // Nested object ending with imageDataUrl must NOT be mis-spliced into top-level result.
+        let mut nested =
+            br#"{"id":8,"result":{"nested":{"a":1,"imageDataUrl":"data:image/jpeg;base64,QUFB"}}}"#
+                .to_vec();
+        let (id2, reply2) = parse_relay_reply_line(&mut nested, &mut meta_buf).unwrap();
+        assert_eq!(id2, 8);
+        assert!(matches!(reply2.unwrap(), RelayReply::Value(_)));
     }
 }
