@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The project uses [Semantic Versioning](https://semver.org/) and updates this file automatically via [Release Please](https://github.com/googleapis/release-please) from Conventional Commits.
 
+## [0.9.4](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.9.3...v0.9.4) (2026-12-04)
+
+
+### Bug Fixes
+
+* **tests:** eliminate 45ms piggyback timing race in cdp_client test ([#83](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/83)) ([9282b34](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/9282b34740b2b17ba80370439c48c5dd785b62df))
+
 ## [0.9.3](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.9.2...v0.9.3) (2026-12-04)
 
 
