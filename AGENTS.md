@@ -1,24 +1,17 @@
 # AGENTS.md
 
-Guidance for AI coding agents working in `chrome-stream-mcp`. For runtime MCP tool usage and Chrome debugging workflows, see [skills/chrome-stream/SKILL.md](skills/chrome-stream/SKILL.md). Humans: see [README.md](README.md).
-
-## Architecture
-
-- `src/cdp/` — Loopback-only Chrome DevTools discovery (`discovery.rs`), WebSocket protocol (`protocol.rs`), and screencast/input client (`client.rs`).
-- `src/relay/` — Persistent single-approval `0600` Unix-socket IPC relay daemon (`daemon.rs`, `ipc.rs`) keeping Chrome debugging authorization alive across reloads.
-- `src/mcp/` — MCP stdio JSON-RPC server (`server.rs`), 3 public tools + App-only panel tools with automatic path/token redaction.
-- `panel/` — Zero-dependency dark-first SEP-1865 canvas viewer (`build.ts` -> `panel/dist/panel.html`, within `10 MiB` SEP-1865 limit).
-- `plugin.json`, `mcp_config.json`, `skills/chrome-stream/SKILL.md` — Official Antigravity plugin & portable Agent Skill bundle (no always-on `rules/AGENTS.md` to keep idle prompt overhead at zero).
+Guidance for AI coding agents working in `chrome-stream-mcp` (runtime MCP workflows: [skills/chrome-stream/SKILL.md](skills/chrome-stream/SKILL.md); humans: [README.md](README.md)).
 
 ## Build, Test & Security Gates (run before every PR)
 
 ```sh
 npm --prefix panel run typecheck && npm --prefix panel run build && npm --prefix panel test
-cargo test --locked
+cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
 ./scripts/check_sanitized.sh
 ```
 
 Release binary build (remap local paths):
+
 ```sh
 RUSTFLAGS="--remap-path-prefix=$HOME=/build" cargo build --release --locked
 ```
@@ -26,6 +19,6 @@ RUSTFLAGS="--remap-path-prefix=$HOME=/build" cargo build --release --locked
 ## Invariants
 
 - Enforce loopback-only (`127.0.0.1` / `::1`) targets and `0600` local relay socket permissions; never make outbound network requests.
-- Keep `panel/dist/panel.html` within `10 MiB` SEP-1865 limit; keep tool outputs redacted of local paths and raw DevTools WebSocket tokens.
-- Never auto-dial Chrome on `chrome_stream_stage` and never auto-create `about:blank` when all tabs are closed.
-- Run `./scripts/check_sanitized.sh` before every push (must exit 0).
+- Keep `panel/dist/panel.html` within the `10 MiB` SEP-1865 limit and keep zero always-on `rules/AGENTS.md` in the plugin bundle.
+- Redact local paths and raw DevTools WebSocket tokens from all tool outputs; never auto-dial Chrome on `chrome_stream_stage` and never auto-create `about:blank` when all tabs are closed.
+- Never commit personal paths, tokens, or emails (`./scripts/check_sanitized.sh` must exit 0).
