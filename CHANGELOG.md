@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The project uses [Semantic Versioning](https://semver.org/) and updates this file automatically via [Release Please](https://github.com/googleapis/release-please) from Conventional Commits.
 
+## [0.9.5](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.9.4...v0.9.5) (2026-12-04)
+
+
+### Documentation
+
+* prune restated architecture map from AGENTS.md ([#85](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/85)) ([98d2914](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/98d2914a85d53441187bb6dc3da9d4215ae17f21))
+
 ## [0.9.4](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.9.3...v0.9.4) (2026-12-04)
 
 
