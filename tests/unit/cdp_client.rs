@@ -25,6 +25,7 @@ struct MockState {
     empty_webp_shots: usize,
     deferred_screenshot: Option<mpsc::Sender<u64>>,
     popup_after_mouse_press: bool,
+    screencast_after_mouse_release: Option<String>,
 }
 
 struct MockTransport {
@@ -55,6 +56,7 @@ impl MockTransport {
                 empty_webp_shots: 0,
                 deferred_screenshot: None,
                 popup_after_mouse_press: false,
+                screencast_after_mouse_release: None,
             }),
             on_event,
         })
@@ -315,6 +317,19 @@ impl CdpTransport for MockTransport {
                                 }}),
                                 None,
                             ));
+                        }
+                        if params["type"] == "mouseReleased" {
+                            if let Some(b64) = st.screencast_after_mouse_release.take() {
+                                post_events.push((
+                                    "Page.screencastFrame".into(),
+                                    json!({
+                                        "data": b64,
+                                        "metadata": { "deviceWidth": 1440, "deviceHeight": 900 },
+                                        "sessionId": 9,
+                                    }),
+                                    session_id.clone(),
+                                ));
+                            }
                         }
                         Ok(json!({}))
                     }
@@ -2283,22 +2298,9 @@ fn wan_1hz_clock_gates_retina_crisp_bombs_caches_chrome_viewport_and_piggybacks_
         .unwrap()
         .starts_with("data:image/jpeg;base64,"));
 
-    // Push post-click frame shortly after input starts -> piggyback waits <= 45ms and captures it in 1 call!
-    let sid = client.tabs.lock().unwrap().session_for("t-app").unwrap();
-    let mock_push = Arc::clone(&mock);
-    let sid_push = sid.clone();
-    let pusher = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(12));
-        mock_push.push_event(
-            "Page.screencastFrame",
-            json!({
-                "data": base64_encode(b"after-click-pixels"),
-                "metadata": { "deviceWidth": 1440, "deviceHeight": 900 },
-                "sessionId": 9,
-            }),
-            Some(&sid_push),
-        );
-    });
+    // Emit post-click frame when mouseReleased completes -> piggyback captures it in 1 call deterministically.
+    mock.state.lock().unwrap().screencast_after_mouse_release =
+        Some(base64_encode(b"after-click-pixels"));
     let clicked = client
         .dispatch_input_batch(InputBatchParams {
             target_id: Some("t-app".into()),
@@ -2319,7 +2321,6 @@ fn wan_1hz_clock_gates_retina_crisp_bombs_caches_chrome_viewport_and_piggybacks_
             ..Default::default()
         })
         .unwrap();
-    pusher.join().unwrap();
     assert_eq!(clicked["ok"], true);
     assert_eq!(clicked["changed"], true);
     assert_eq!(
