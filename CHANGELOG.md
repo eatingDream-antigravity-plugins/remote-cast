@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The project uses [Semantic Versioning](https://semver.org/) and updates this file automatically via [Release Please](https://github.com/googleapis/release-please) from Conventional Commits.
 
+## [0.9.3](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.9.2...v0.9.3) (2026-12-04)
+
+
+### Bug Fixes
+
+* **tests:** eliminate CI timing races in invariant tests ([#81](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/81)) ([1cee12f](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/1cee12fd1277b144aabe846940eca56b6d7d248a))
+
 ## [0.9.2](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.9.1...v0.9.2) (2026-12-03)
 
 
