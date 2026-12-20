@@ -2,7 +2,7 @@
 name = "chrome-stream-mcp"
 version = "0.9.5"
 edition = "2021"
-license = "MIT"
+license-file = "LICENSE"
 description = "Low-bandwidth native Rust Chrome DevTools screencast relay, interactive browser controller, and MCP App server."
 repository = "https://github.com/eatingDream-antigravity-plugins/remote-cast"
 keywords = ["chrome", "cdp", "screencast", "mcp", "browser"]
