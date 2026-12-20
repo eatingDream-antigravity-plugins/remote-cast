@@ -51,7 +51,7 @@ fn setup_fake_release_fixture(root: &Path, version: &str) -> (PathBuf, PathBuf, 
     fs::write(stage.join("assets/logo.svg"), "<svg/>\n").unwrap();
     fs::write(stage.join("docs/ai-guide.md"), "# guide\n").unwrap();
     fs::write(stage.join("llms.txt"), "llms\n").unwrap();
-    fs::write(stage.join("LICENSE"), "MIT\n").unwrap();
+    fs::write(stage.join("LICENSE"), "MITNC-1.0\n").unwrap();
     fs::write(stage.join("README.md"), "# README\n").unwrap();
     fs::write(stage.join("README.zh-CN.md"), "# 中文说明\n").unwrap();
 
