@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The project uses [Semantic Versioning](https://semver.org/) and updates this file automatically via [Release Please](https://github.com/googleapis/release-please) from Conventional Commits.
 
+## [0.9.6](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.9.5...v0.9.6) (2026-12-29)
+
+
+### Bug Fixes
+
+* **doctor:** report DevToolsActivePort permission denial and refresh dependencies ([#96](https://github.com/eatingDream-antigravity-plugins/remote-cast/issues/96)) ([39982d0](https://github.com/eatingDream-antigravity-plugins/remote-cast/commit/39982d03c81f5c8f1480f889125a2d30f2456fd0))
+
 ## [0.9.5](https://github.com/eatingDream-antigravity-plugins/remote-cast/compare/v0.9.4...v0.9.5) (2026-12-04)
 
 
