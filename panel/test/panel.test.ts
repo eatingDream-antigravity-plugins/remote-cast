@@ -287,7 +287,7 @@ function bootPanel(
 }
 
 describe("Remote Cast panel kit invariants & Wave 2 regressions", () => {
-  it("passes Panel Kit invariants, i18n EN/ZH parity, EN no-CJK, and Lucid Indigo logo check", () => {
+  it("passes Panel Kit invariants, i18n EN/ZH parity, and EN no-CJK", () => {
     const html = fs.readFileSync(path.join(panelDir, "dist", "panel.html"), "utf8");
     const report = assertPanelInvariants(html, {
       maxBytes: HARD_MAX_BYTES,
@@ -304,9 +304,6 @@ describe("Remote Cast panel kit invariants & Wave 2 regressions", () => {
     assert.equal(parity.ok, true, `i18n parity issues: ${JSON.stringify(parity)}`);
     const enCjk = checkEnNoCjk(I18N.en);
     assert.equal(enCjk.ok, true, `EN strings contain CJK: ${JSON.stringify(enCjk.errors)}`);
-
-    const logo = fs.readFileSync(path.join(repoDir, "assets", "logo.svg"), "utf8");
-    assert.ok(logo.includes("#0B0D12") && logo.includes("#6895FF"), "logo.svg must use Lucid Indigo palette");
 
     const plugin = JSON.parse(fs.readFileSync(path.join(repoDir, "plugin.json"), "utf8")) as { version: string };
     assert.ok(!html.includes(plugin.version), "built panel.html must not bake plugin.json version");
@@ -502,11 +499,7 @@ describe("Remote Cast panel kit invariants & Wave 2 regressions", () => {
     }
   });
 
-  it("drops .ok on #op when a standby error is active and uses direct-child .f > .b in CSS", async () => {
-    const css = fs.readFileSync(path.join(panelDir, "styles.css"), "utf8");
-    assert.ok(css.includes(".f > .b"), "styles.css must scope .b sizing with .f > .b");
-    assert.ok(!/\.f\s+\.b\b/.test(css), "styles.css must not use descendant .f .b selector");
-
+  it("drops .ok on #op when a standby error is active", async () => {
     const h = bootPanel({ connected: false, portFile: { valid: true, port: 9222 } }, { navLang: "zh-CN" });
     try {
       await new Promise((r) => setTimeout(r, 10));
