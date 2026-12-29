@@ -39,6 +39,66 @@ fn print_usage() {
     }
 }
 
+fn format_chrome_doctor_lines(
+    lang: Lang,
+    chrome_ok: bool,
+    port_file: &PortFileStatus,
+    managed_remote: Option<u16>,
+    debug_port: u16,
+    fallback_ws_ready: bool,
+) -> Vec<String> {
+    match lang {
+        Lang::En => {
+            let permission_note = if port_file.permission_denied {
+                ", permissionDenied=true"
+            } else {
+                ""
+            };
+            let mut lines = vec![format!(
+                "  Chrome     : {} (DevToolsActivePort valid={}, stale={}{permission_note}, port={:?}, separate={:?}, fallback :{}={})",
+                if chrome_ok { "READY" } else { "NOT FOUND" },
+                port_file.valid,
+                port_file.stale,
+                port_file.port,
+                managed_remote,
+                debug_port,
+                fallback_ws_ready
+            )];
+            if port_file.permission_denied {
+                lines.push(
+                    "  WARNING    : Permission denied reading DevToolsActivePort (check OS app-data/file permissions or launch Chrome with an explicit debug port)"
+                        .to_string(),
+                );
+            }
+            lines
+        }
+        Lang::ZhCn => {
+            let permission_note = if port_file.permission_denied {
+                ", 权限被拒=true"
+            } else {
+                ""
+            };
+            let mut lines = vec![format!(
+                "  Chrome 调试: {} (DevToolsActivePort 有效={}, 过期={}{permission_note}, 端口={:?}, 独立端口={:?}, 备用 :{}={})",
+                if chrome_ok { "已就绪" } else { "未检测到" },
+                port_file.valid,
+                port_file.stale,
+                port_file.port,
+                managed_remote,
+                debug_port,
+                fallback_ws_ready
+            )];
+            if port_file.permission_denied {
+                lines.push(
+                    "  警告       : 读取 DevToolsActivePort 时权限被拒（请检查系统应用数据/文件访问权限，或使用显式调试端口启动 Chrome）"
+                        .to_string(),
+                );
+            }
+            lines
+        }
+    }
+}
+
 fn run_doctor(cfg: &Config, as_json: bool) -> ExitCode {
     let lang = current_lang();
     let port_file = discover_port_file(&cfg.port_files);
@@ -91,11 +151,16 @@ fn run_doctor(cfg: &Config, as_json: bool) -> ExitCode {
     match lang {
         Lang::En => {
             println!("Remote Cast Doctor (v{APP_VERSION})");
-            println!(
-                "  Chrome     : {} (DevToolsActivePort valid={}, stale={}, port={:?}, separate={:?}, fallback :{}={})",
-                if chrome_ok { "READY" } else { "NOT FOUND" },
-                port_file.valid, port_file.stale, port_file.port, managed_remote, cfg.debug_port, debug_port_ws.is_some()
-            );
+            for line in format_chrome_doctor_lines(
+                lang,
+                chrome_ok,
+                &port_file,
+                managed_remote,
+                cfg.debug_port,
+                debug_port_ws.is_some(),
+            ) {
+                println!("{line}");
+            }
             println!(
                 "  Relay Sock : {} ({}, mode={sock_mode}, version={relay_ver}, pid={relay_pid})",
                 if relay_ok { "ALIVE" } else { "STOPPED" },
@@ -121,11 +186,16 @@ fn run_doctor(cfg: &Config, as_json: bool) -> ExitCode {
         }
         Lang::ZhCn => {
             println!("Remote Cast 诊断报告 (v{APP_VERSION})");
-            println!(
-                "  Chrome 调试: {} (DevToolsActivePort 有效={}, 过期={}, 端口={:?}, 独立端口={:?}, 备用 :{}={})",
-                if chrome_ok { "已就绪" } else { "未检测到" },
-                port_file.valid, port_file.stale, port_file.port, managed_remote, cfg.debug_port, debug_port_ws.is_some()
-            );
+            for line in format_chrome_doctor_lines(
+                lang,
+                chrome_ok,
+                &port_file,
+                managed_remote,
+                cfg.debug_port,
+                debug_port_ws.is_some(),
+            ) {
+                println!("{line}");
+            }
             println!(
                 "  本地中继   : {} ({}, 权限={sock_mode}, 版本={relay_ver}, pid={relay_pid})",
                 if relay_ok { "运行中" } else { "未运行" },
@@ -279,6 +349,7 @@ mod tests {
             exists: true,
             valid: true,
             stale: false,
+            permission_denied: false,
             port: Some(9222),
             ws_url: Some("ws://127.0.0.1:9222/devtools/browser/fixture".into()),
             updated_at: None,
@@ -304,6 +375,38 @@ mod tests {
         let rendered = report.to_string();
         assert!(!rendered.contains("/diagnostic-fixture"));
         assert!(!rendered.contains("ws://"));
+    }
+
+    #[test]
+    fn doctor_formats_permission_denied_without_leaking_local_paths() {
+        let mut cfg = Config::load();
+        cfg.relay_sock = "/diagnostic-fixture/relay.sock".into();
+        cfg.panel_html = "/diagnostic-fixture/panel.html".into();
+        let status = PortFileStatus {
+            exists: true,
+            valid: false,
+            stale: false,
+            permission_denied: true,
+            port: None,
+            ws_url: None,
+            updated_at: None,
+            path: "/diagnostic-fixture/DevToolsActivePort".into(),
+        };
+
+        let report = doctor_report(&cfg, &status, false, None, None);
+        assert_eq!(report["chrome"]["portFile"]["permissionDenied"], true);
+        assert!(!report.to_string().contains("/diagnostic-fixture"));
+
+        let en = format_chrome_doctor_lines(Lang::En, false, &status, None, 9222, false).join("\n");
+        assert!(en.contains("permissionDenied=true"));
+        assert!(en.contains("Permission denied reading DevToolsActivePort"));
+        assert!(!en.contains("/diagnostic-fixture"));
+
+        let zh =
+            format_chrome_doctor_lines(Lang::ZhCn, false, &status, None, 9222, false).join("\n");
+        assert!(zh.contains("权限被拒=true"));
+        assert!(zh.contains("读取 DevToolsActivePort 时权限被拒"));
+        assert!(!zh.contains("/diagnostic-fixture"));
     }
 
     #[test]

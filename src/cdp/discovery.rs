@@ -18,6 +18,8 @@ pub struct PortFileStatus {
     pub valid: bool,
     #[serde(default)]
     pub stale: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub permission_denied: bool,
     pub port: Option<u16>,
     pub ws_url: Option<String>,
     pub updated_at: Option<String>,
@@ -28,13 +30,17 @@ impl PortFileStatus {
     /// Privacy-safe summary for MCP responses and SSR boot payloads:
     /// omits local filesystem paths and raw DevTools browser WebSocket tokens.
     pub fn public_summary(&self) -> Value {
-        json!({
+        let mut summary = json!({
             "exists": self.exists,
             "valid": self.valid,
             "stale": self.stale,
             "port": self.port,
             "updatedAt": self.updated_at,
-        })
+        });
+        if self.permission_denied {
+            summary["permissionDenied"] = json!(true);
+        }
+        summary
     }
 }
 
@@ -53,16 +59,28 @@ pub fn is_loopback_port_alive(port: u16) -> bool {
     TcpStream::connect_timeout(&v6, Duration::from_millis(80)).is_ok()
 }
 
-fn empty_port_status(path_str: String, exists: bool, updated_at: Option<String>) -> PortFileStatus {
+fn empty_port_status(
+    path_str: String,
+    exists: bool,
+    permission_denied: bool,
+    updated_at: Option<String>,
+) -> PortFileStatus {
     PortFileStatus {
         exists,
         valid: false,
         stale: false,
+        permission_denied,
         port: None,
         ws_url: None,
         updated_at,
         path: path_str,
     }
+}
+
+fn format_modified_at(meta: &std::fs::Metadata) -> Option<String> {
+    meta.modified()
+        .ok()
+        .map(|t| DateTime::<Utc>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
 }
 
 pub fn read_port_file(path: &Path) -> PortFileStatus {
@@ -74,32 +92,34 @@ pub fn read_port_file(path: &Path) -> PortFileStatus {
     {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return empty_port_status(path_str, false, None);
+            return empty_port_status(path_str, false, false, None);
         }
-        Err(_) => return empty_port_status(path_str, true, None),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            let updated_at = std::fs::symlink_metadata(path)
+                .ok()
+                .and_then(|meta| format_modified_at(&meta));
+            return empty_port_status(path_str, true, true, updated_at);
+        }
+        Err(_) => return empty_port_status(path_str, true, false, None),
     };
 
     let Ok(meta) = file.metadata() else {
-        return empty_port_status(path_str, true, None);
+        return empty_port_status(path_str, true, false, None);
     };
 
-    let updated_at = meta
-        .modified()
-        .ok()
-        .map(|t| DateTime::<Utc>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    let updated_at = format_modified_at(&meta);
 
     if !meta.is_file() || meta.uid() != effective_uid() || (meta.mode() & 0o022 != 0) {
-        return empty_port_status(path_str, true, updated_at);
+        return empty_port_status(path_str, true, false, updated_at);
     }
 
     let mut raw = String::new();
-    if file
-        .take(MAX_PORT_FILE_BYTES + 1)
-        .read_to_string(&mut raw)
-        .is_err()
-        || raw.len() as u64 > MAX_PORT_FILE_BYTES
-    {
-        return empty_port_status(path_str, true, updated_at);
+    match file.take(MAX_PORT_FILE_BYTES + 1).read_to_string(&mut raw) {
+        Ok(_) if raw.len() as u64 <= MAX_PORT_FILE_BYTES => {}
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return empty_port_status(path_str, true, true, updated_at);
+        }
+        _ => return empty_port_status(path_str, true, false, updated_at),
     }
 
     let lines: Vec<&str> = raw
@@ -126,6 +146,7 @@ pub fn read_port_file(path: &Path) -> PortFileStatus {
         exists: true,
         valid: alive,
         stale,
+        permission_denied: false,
         port: if syntax_valid { port } else { None },
         ws_url: if alive { candidate } else { None },
         updated_at,
@@ -320,6 +341,7 @@ mod tests {
         assert_eq!(summary["valid"], true);
         assert_eq!(summary["stale"], false);
         assert_eq!(summary["port"], live_port);
+        assert!(summary.get("permissionDenied").is_none());
         assert!(summary.get("path").is_none());
         assert!(summary.get("wsUrl").is_none());
 
@@ -425,5 +447,55 @@ mod tests {
 
         drop(listener);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_port_file_reports_permission_denied_and_serializes_conditionally() {
+        let normal = empty_port_status("/fixture/DevToolsActivePort".into(), false, false, None);
+        let normal_json = serde_json::to_value(&normal).unwrap();
+        assert!(normal_json.get("permissionDenied").is_none());
+        assert!(normal.public_summary().get("permissionDenied").is_none());
+
+        let denied = empty_port_status("/fixture/DevToolsActivePort".into(), true, true, None);
+        let denied_json = serde_json::to_value(&denied).unwrap();
+        assert_eq!(denied_json["permissionDenied"], true);
+        let denied_summary = denied.public_summary();
+        assert_eq!(denied_summary["exists"], true);
+        assert_eq!(denied_summary["valid"], false);
+        assert_eq!(denied_summary["stale"], false);
+        assert_eq!(denied_summary["permissionDenied"], true);
+        assert!(denied_summary.get("path").is_none());
+        assert!(denied_summary.get("wsUrl").is_none());
+
+        // Real filesystem PermissionDenied check (skipped only if running as root uid 0).
+        if effective_uid() != 0 {
+            let dir = std::env::temp_dir().join(format!(
+                "chrome-stream-port-perm-test-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+
+            let unreadable = dir.join("DevToolsActivePort");
+            fs::write(&unreadable, "9222\n/devtools/browser/denied-id\n").unwrap();
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let st = read_port_file(&unreadable);
+            assert!(st.exists);
+            assert!(!st.valid);
+            assert!(!st.stale);
+            assert!(st.permission_denied);
+            assert!(st.port.is_none());
+            assert!(st.ws_url.is_none());
+            assert!(st.updated_at.is_some());
+            assert_eq!(st.public_summary()["permissionDenied"], true);
+
+            let discovered = discover_port_file(&[dir.join("MissingPort"), unreadable.clone()]);
+            assert!(discovered.exists);
+            assert!(discovered.permission_denied);
+
+            let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
